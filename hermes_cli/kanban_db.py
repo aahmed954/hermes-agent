@@ -5066,6 +5066,316 @@ class ArtifactPreservationError(RuntimeError):
     """Raised when a declared scratch deliverable cannot be preserved."""
 
 
+class CompletionIntegrityError(RuntimeError):
+    """Raised when completion fails the fail-closed artifact-integrity gate.
+
+    ``code`` is a stable machine token (e.g. ``COMPLETE_ARTIFACT_MISSING``).
+    The task status is never mutated when this is raised.
+    """
+
+    def __init__(self, message: str, *, code: str = "COMPLETE_ARTIFACT_MISSING"):
+        self.code = code
+        super().__init__(message)
+
+
+# Keywords / patterns that mark a card body as artifact-producing when the
+# worker does not pass an explicit artifact_required flag (R68-P4 design).
+_ARTIFACT_BODY_TOKEN_RE = re.compile(
+    r"(?i)\b("
+    r"DELIVERABLE|ARTIFACT|report|memo|ledger|pack|chart|JSON|CSV"
+    r")\b"
+)
+_ARTIFACT_BODY_PATH_RE = re.compile(
+    r"(?i)(/data/projects/|acceptance\s+path\s*[:=])"
+)
+_CONTROLLED_RESULT_TYPES = frozenset({
+    "decision",
+    "routing",
+    "heartbeat",
+    "no-op-verification",
+})
+# Short mtime settle window: two identical snapshots required before hash.
+_ARTIFACT_MTIME_SETTLE_SECONDS = 0.05
+_ARTIFACT_MTIME_SETTLE_ROUNDS = 2
+
+
+def body_has_artifact_language(body: Optional[str]) -> bool:
+    """Return True when task body language implies a durable deliverable."""
+    text = body or ""
+    if not text.strip():
+        return False
+    return bool(_ARTIFACT_BODY_TOKEN_RE.search(text) or _ARTIFACT_BODY_PATH_RE.search(text))
+
+
+def _extract_seed_deliverable_basenames(body: Optional[str]) -> list[str]:
+    """Best-effort basenames named by the seed body (intent, not proof)."""
+    text = body or ""
+    names: list[str] = []
+    seen: set[str] = set()
+    # DELIVERABLE: /abs/path.md  or  DELIVERABLE=/abs/path
+    deliverable_re = re.compile(
+        r"(?im)^\s*DELIVERABLE\s*[:=]\s*(.+)$"
+    )
+    for match in deliverable_re.finditer(text):
+        raw = match.group(1).strip()
+        # Strip common surrounding quotes/backticks.
+        if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "`'\"":
+            raw = raw[1:-1].strip()
+        base = Path(raw).name
+        if base and base not in seen:
+            seen.add(base)
+            names.append(base)
+    path_re = re.compile(r"(/data/projects/\S+)")
+    for match in path_re.finditer(text):
+        token = match.group(1).rstrip(".,;:!?)]}")
+        # Drop trailing quotes if present.
+        while token and token[-1] in "`'\"":
+            token = token[:-1]
+        base = Path(token).name
+        if base and base not in seen:
+            seen.add(base)
+            names.append(base)
+    return names
+
+
+def _resolve_artifact_required(
+    *,
+    body: Optional[str],
+    artifact_required: Optional[bool],
+    metadata: Optional[dict],
+) -> tuple[bool, Optional[str]]:
+    """Return (required, explicit_source).
+
+    Explicit top-level or metadata flag wins. Otherwise infer from body
+    artifact language. Default for non-artifact bodies is not-required so
+    legacy routing/decision completions keep working.
+    """
+    if artifact_required is not None:
+        return bool(artifact_required), "arg"
+    if isinstance(metadata, dict) and "artifact_required" in metadata:
+        return bool(metadata.get("artifact_required")), "metadata"
+    if body_has_artifact_language(body):
+        return True, "inferred_body"
+    return False, None
+
+
+def _resolve_result_type(
+    *,
+    result_type: Optional[str],
+    metadata: Optional[dict],
+) -> Optional[str]:
+    if result_type is not None and str(result_type).strip():
+        return str(result_type).strip()
+    if isinstance(metadata, dict):
+        rt = metadata.get("result_type")
+        if isinstance(rt, str) and rt.strip():
+            return rt.strip()
+    return None
+
+
+def _mtime_settle_ok(path: Path) -> bool:
+    """Require a stable size+mtime across a short settle window."""
+    try:
+        st0 = path.stat()
+    except OSError:
+        return False
+    for _ in range(_ARTIFACT_MTIME_SETTLE_ROUNDS):
+        time.sleep(_ARTIFACT_MTIME_SETTLE_SECONDS)
+        try:
+            st1 = path.stat()
+        except OSError:
+            return False
+        if (st1.st_mtime_ns, st1.st_size, st1.st_ino) != (
+            st0.st_mtime_ns,
+            st0.st_size,
+            st0.st_ino,
+        ):
+            return False
+        st0 = st1
+    return True
+
+
+def _file_sha256_and_newlines(path: Path) -> tuple[str, int, int]:
+    """Return (sha256_hex, byte_size, newline_count) for a regular file."""
+    h = hashlib.sha256()
+    newlines = 0
+    size = 0
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+            newlines += chunk.count(b"\n")
+            size += len(chunk)
+    return h.hexdigest(), size, newlines
+
+
+def _guess_content_type(path: Path) -> str:
+    suffix = path.suffix.lower()
+    mapping = {
+        ".md": "text/markdown",
+        ".txt": "text/plain",
+        ".json": "application/json",
+        ".csv": "text/csv",
+        ".html": "text/html",
+        ".pdf": "application/pdf",
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".gif": "image/gif",
+        ".webp": "image/webp",
+        ".svg": "image/svg+xml",
+        ".py": "text/x-python",
+        ".yaml": "application/yaml",
+        ".yml": "application/yaml",
+    }
+    return mapping.get(suffix, "application/octet-stream")
+
+
+def _validate_regular_artifact_path(raw: str) -> Path:
+    """Fail-closed path checks for a declared completion artifact."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise CompletionIntegrityError(
+            "artifact path is empty",
+            code="COMPLETE_ARTIFACT_INVALID",
+        )
+    s = raw.strip()
+    if any(ch in s for ch in ("*", "?", "[")) or "${" in s or "$(" in s:
+        raise CompletionIntegrityError(
+            f"artifact path looks like a glob or unexpanded variable: {s}",
+            code="COMPLETE_ARTIFACT_INVALID",
+        )
+    p = Path(s).expanduser()
+    if not p.is_absolute():
+        raise CompletionIntegrityError(
+            f"artifact path must be absolute: {s}",
+            code="COMPLETE_ARTIFACT_INVALID",
+        )
+    if p.is_symlink():
+        # Allow symlinks only when the resolved target is a regular file.
+        try:
+            resolved = p.resolve(strict=True)
+        except OSError as exc:
+            raise CompletionIntegrityError(
+                f"artifact symlink could not be resolved: {s}: {exc}",
+                code="COMPLETE_ARTIFACT_INVALID",
+            ) from exc
+        if not resolved.is_file() or resolved.is_symlink():
+            raise CompletionIntegrityError(
+                f"artifact symlink does not resolve to a regular file: {s}",
+                code="COMPLETE_ARTIFACT_INVALID",
+            )
+        p = resolved
+    if p.is_dir():
+        raise CompletionIntegrityError(
+            f"artifact path is a directory, not a file: {s}",
+            code="COMPLETE_ARTIFACT_INVALID",
+        )
+    if not p.is_file():
+        raise CompletionIntegrityError(
+            f"artifact path missing or not a regular file: {s}",
+            code="COMPLETE_ARTIFACT_MISSING",
+        )
+    try:
+        if p.stat().st_size <= 0:
+            raise CompletionIntegrityError(
+                f"artifact path is empty (0 bytes): {s}",
+                code="COMPLETE_ARTIFACT_EMPTY",
+            )
+    except OSError as exc:
+        raise CompletionIntegrityError(
+            f"artifact path unreadable: {s}: {exc}",
+            code="COMPLETE_ARTIFACT_INVALID",
+        ) from exc
+    if not _mtime_settle_ok(p):
+        raise CompletionIntegrityError(
+            f"artifact changed during mtime settle; re-run completion: {s}",
+            code="COMPLETE_ARTIFACT_UNSETTLED",
+        )
+    return p
+
+
+def _build_artifact_manifest(
+    *,
+    task_id: str,
+    declared_path: str,
+    stored_path: Path,
+    source: str,
+    artifact_id: Optional[int] = None,
+    verified_at: Optional[str] = None,
+) -> dict:
+    sha, size, newlines = _file_sha256_and_newlines(stored_path)
+    if size <= 0:
+        raise CompletionIntegrityError(
+            f"artifact path is empty (0 bytes): {stored_path}",
+            code="COMPLETE_ARTIFACT_EMPTY",
+        )
+    from datetime import datetime, timezone
+    ts = verified_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {
+        "task_id": task_id,
+        "artifact_id": artifact_id,
+        "declared_path": declared_path,
+        "stored_path": str(stored_path),
+        "sha256": sha,
+        "bytes": size,
+        "newline_count": newlines,
+        "content_type": _guess_content_type(stored_path),
+        "verified_at": ts,
+        "source": source,
+    }
+
+
+def _collect_attachment_manifests(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    seen_sha: set[str],
+) -> list[dict]:
+    manifests: list[dict] = []
+    for att in list_attachments(conn, task_id):
+        path = Path(att.stored_path)
+        if not path.is_file() or path.stat().st_size <= 0:
+            continue
+        if not _mtime_settle_ok(path):
+            raise CompletionIntegrityError(
+                f"existing attachment changed during mtime settle: {path}",
+                code="COMPLETE_ARTIFACT_UNSETTLED",
+            )
+        manifest = _build_artifact_manifest(
+            task_id=task_id,
+            declared_path=att.stored_path,
+            stored_path=path,
+            source="kanban_attach" if (att.uploaded_by or "").startswith("kanban_attach") else (
+                "kanban_complete" if att.uploaded_by == "kanban_complete" else "attachment"
+            ),
+            artifact_id=att.id,
+        )
+        if manifest["sha256"] in seen_sha:
+            continue
+        seen_sha.add(manifest["sha256"])
+        manifests.append(manifest)
+    return manifests
+
+
+def _name_drift_warnings(body: Optional[str], manifests: list[dict]) -> list[str]:
+    seed_names = _extract_seed_deliverable_basenames(body)
+    if not seed_names or not manifests:
+        return []
+    actual = {Path(m["stored_path"]).name for m in manifests}
+    actual |= {Path(m.get("declared_path") or "").name for m in manifests}
+    actual.discard("")
+    warnings: list[str] = []
+    for seed in seed_names:
+        if seed not in actual:
+            warnings.append(
+                f"NAME_DRIFT: seed body named {seed!r} but completion "
+                f"artifacts are {sorted(actual)!r}"
+            )
+    return warnings
+
+
 def complete_task(
     conn: sqlite3.Connection,
     task_id: str,
@@ -5076,6 +5386,8 @@ def complete_task(
     created_cards: Optional[Iterable[str]] = None,
     expected_run_id: Optional[int] = None,
     fire_lifecycle_hook: bool = True,
+    artifact_required: Optional[bool] = None,
+    result_type: Optional[str] = None,
 ) -> bool:
     """Transition ``running|ready|blocked|review -> done`` and record ``result``.
 
@@ -5145,127 +5457,312 @@ def complete_task(
     metadata = _merge_completion_prose_artifacts(
         conn, task_id, metadata, summary=summary, result=result,
     )
-    with write_txn(conn):
-        # Parent completion is a hard invariant even for direct human review
-        # approval. A parent may have been reopened after this task entered
-        # ``review`` or ``running``.
-        if not _parents_satisfied(conn, task_id):
-            return False
-        prior = conn.execute(
-            "SELECT status FROM tasks WHERE id = ?",
-            (task_id,),
-        ).fetchone()
-        prior_status = prior["status"] if prior else None
-        if expected_run_id is None:
-            cur = conn.execute(
-                """
-                UPDATE tasks
-                   SET status       = 'done',
-                       result       = ?,
-                       completed_at = ?,
-                       claim_lock   = NULL,
-                       claim_expires= NULL,
-                       worker_pid   = NULL,
-                       block_kind   = NULL,
-                       block_recurrences = 0
-                 WHERE id = ?
-                   AND status IN ('running', 'ready', 'blocked', 'review')
-                """,
-                (result, now, task_id),
-            )
-        else:
-            cur = conn.execute(
-                """
-                UPDATE tasks
-                   SET status       = 'done',
-                       result       = ?,
-                       completed_at = ?,
-                       claim_lock   = NULL,
-                       claim_expires= NULL,
-                       worker_pid   = NULL,
-                       block_kind   = NULL,
-                       block_recurrences = 0
-                 WHERE id = ?
-                   AND status IN ('running', 'ready', 'blocked', 'review')
-                   AND current_run_id = ?
-                """,
-                (result, now, task_id, int(expected_run_id)),
-            )
-        if cur.rowcount != 1:
-            return False
-        if isinstance(metadata, dict):
-            _persist_scratch_completion_artifacts(conn, task_id, metadata)
-            for stored_path in metadata.pop("_staged_artifacts", []):
-                path = Path(stored_path)
-                _insert_completion_attachment(
-                    conn,
-                    task_id,
-                    filename=path.name,
-                    stored_path=str(path),
-                    size=path.stat().st_size,
-                    created_at=now,
+
+    # --- R68-P4A completion-integrity gate: resolve policy before any write ---
+    task_row = get_task(conn, task_id)
+    body_text = task_row.body if task_row else None
+    required, required_source = _resolve_artifact_required(
+        body=body_text,
+        artifact_required=artifact_required,
+        metadata=metadata if isinstance(metadata, dict) else None,
+    )
+    resolved_result_type = _resolve_result_type(
+        result_type=result_type,
+        metadata=metadata if isinstance(metadata, dict) else None,
+    )
+
+    # Non-artifact policy gate (before write txn).
+    if not required:
+        if resolved_result_type not in _CONTROLLED_RESULT_TYPES:
+            # When nothing in the body demanded an artifact and the caller
+            # did not explicitly opt out, allow legacy summary-only
+            # completions (routing tests, lifecycle hooks). Explicit
+            # artifact_required=False still requires a controlled type.
+            if required_source in {"arg", "metadata"}:
+                with write_txn(conn):
+                    _append_event(
+                        conn, task_id, "completion_blocked_artifact",
+                        {
+                            "code": "COMPLETE_RESULT_TYPE_REQUIRED",
+                            "detail": (
+                                "artifact_required=false requires controlled "
+                                "result_type in "
+                                f"{sorted(_CONTROLLED_RESULT_TYPES)}"
+                            ),
+                            "result_type": resolved_result_type,
+                        },
+                    )
+                raise CompletionIntegrityError(
+                    "artifact_required=false requires controlled result_type "
+                    f"in {sorted(_CONTROLLED_RESULT_TYPES)}; got "
+                    f"{resolved_result_type!r}",
+                    code="COMPLETE_RESULT_TYPE_REQUIRED",
                 )
-        run_id = _end_run(
-            conn, task_id,
-            outcome="completed", status="done",
-            summary=summary if summary is not None else result,
-            metadata=metadata,
-        )
-        # If complete_task was called on a never-claimed task (ready or
-        # blocked → done with no run in flight), synthesize a
-        # zero-duration run so the handoff fields are persisted in
-        # attempt history instead of silently lost.
-        if run_id is None and (
-            summary or metadata or result or prior_status == "review"
-        ):
-            synth_summary = summary if summary is not None else result
-            synth_metadata = metadata
-            if prior_status == "review" and not synth_summary and not synth_metadata:
-                synth_summary = "Review approved without additional evidence."
-                synth_metadata = {
-                    "source_status": "review",
-                    "approval": "manual",
-                }
-            run_id = _synthesize_ended_run(
-                conn, task_id,
-                outcome="completed",
-                summary=synth_summary,
-                metadata=synth_metadata,
+        structured = (summary if summary is not None else result) or ""
+        if required_source in {"arg", "metadata"} and not str(structured).strip():
+            with write_txn(conn):
+                _append_event(
+                    conn, task_id, "completion_blocked_artifact",
+                    {
+                        "code": "COMPLETE_STRUCTURED_RESULT_REQUIRED",
+                        "detail": "non-artifact completion needs non-empty summary/result",
+                    },
+                )
+            raise CompletionIntegrityError(
+                "artifact_required=false requires a non-empty structured summary/result",
+                code="COMPLETE_STRUCTURED_RESULT_REQUIRED",
             )
-        # Carry the handoff summary in the event payload so gateway
-        # notifiers and dashboard WS consumers can render it without a
-        # second SQL round-trip. First line only, 400 char cap — the
-        # full summary stays on the run row.
-        event_summary = summary if summary is not None else result
-        if prior_status == "review" and not event_summary:
-            event_summary = "Review approved without additional evidence."
-        _ev_lines = (event_summary or "").strip().splitlines()
-        ev_summary = _ev_lines[0][:400] if _ev_lines else ""
-        completed_payload: dict = {
-            "result_len": len(result) if result else 0,
-            "summary": ev_summary or None,
-        }
-        if verified_cards:
-            completed_payload["verified_cards"] = verified_cards
-        # Carry artifact paths in the event payload so the gateway
-        # notifier can upload them as native attachments alongside the
-        # completion message. Workers pass these via
-        # ``kanban_complete(artifacts=[...])`` which stashes the list in
-        # ``metadata["artifacts"]`` — we promote it onto the event so
-        # consumers don't have to fetch the run row to find it.
-        if isinstance(metadata, dict):
-            md_artifacts = metadata.get("artifacts")
-            if isinstance(md_artifacts, (list, tuple)):
-                cleaned_artifacts = [
-                    str(p).strip() for p in md_artifacts if isinstance(p, str) and str(p).strip()
+
+    integrity_manifests: list[dict] = []
+    integrity_warnings: list[str] = []
+
+    try:
+        with write_txn(conn):
+            # Parent completion is a hard invariant even for direct human review
+            # approval. A parent may have been reopened after this task entered
+            # ``review`` or ``running``.
+            if not _parents_satisfied(conn, task_id):
+                return False
+            prior = conn.execute(
+                "SELECT status FROM tasks WHERE id = ?",
+                (task_id,),
+            ).fetchone()
+            prior_status = prior["status"] if prior else None
+
+            # --- R68-P4A: stage artifacts and validate BEFORE the done transition ---
+            # 1) Preserve scratch artifacts and stage attachment rows FIRST.
+            if isinstance(metadata, dict):
+                _persist_scratch_completion_artifacts(conn, task_id, metadata)
+                for stored_path in metadata.pop("_staged_artifacts", []):
+                    path = Path(stored_path)
+                    _insert_completion_attachment(
+                        conn,
+                        task_id,
+                        filename=path.name,
+                        stored_path=str(path),
+                        size=path.stat().st_size,
+                        created_at=now,
+                    )
+
+            # 2) Validate declared artifacts + existing attachments; build manifests.
+            seen_sha: set[str] = set()
+            declared: list[str] = []
+            if isinstance(metadata, dict):
+                raw_arts = metadata.get("artifacts")
+                if isinstance(raw_arts, (list, tuple)):
+                    declared = [
+                        str(p).strip()
+                        for p in raw_arts
+                        if isinstance(p, str) and str(p).strip()
+                    ]
+
+            # Per-path validation errors are deferred: a declared path that
+            # is missing/empty/invalid is only fatal when it leaves ZERO
+            # valid artifacts. This preserves the long-standing notifier
+            # contract that name-only ghost paths alongside a real
+            # deliverable are skipped, while keeping the gate fail-closed
+            # when nothing verifiable survives.
+            deferred_artifact_error: Optional[CompletionIntegrityError] = None
+            for dpath in declared:
+                try:
+                    validated = _validate_regular_artifact_path(dpath)
+                    manifest = _build_artifact_manifest(
+                        task_id=task_id,
+                        declared_path=dpath,
+                        stored_path=validated,
+                        source="kanban_complete",
+                    )
+                except CompletionIntegrityError as per_path_err:
+                    if deferred_artifact_error is None:
+                        deferred_artifact_error = per_path_err
+                    integrity_warnings.append(
+                        f"ARTIFACT_SKIPPED: {dpath} "
+                        f"({getattr(per_path_err, 'code', 'COMPLETE_ARTIFACT_INVALID')})"
+                    )
+                    continue
+                if manifest["sha256"] in seen_sha:
+                    continue
+                seen_sha.add(manifest["sha256"])
+                integrity_manifests.append(manifest)
+
+            integrity_manifests.extend(
+                _collect_attachment_manifests(conn, task_id, seen_sha=seen_sha)
+            )
+            integrity_warnings.extend(
+                _name_drift_warnings(body_text, integrity_manifests)
+            )
+
+            if required and not integrity_manifests:
+                if deferred_artifact_error is not None:
+                    raise deferred_artifact_error
+                raise CompletionIntegrityError(
+                    "artifact-producing completion requires at least one "
+                    "regular, readable, non-empty artifact via artifacts=[] "
+                    "or a durable task attachment",
+                    code="COMPLETE_ARTIFACT_MISSING",
+                )
+
+            # 3) Only now transition status → done.
+            if expected_run_id is None:
+                cur = conn.execute(
+                    """
+                    UPDATE tasks
+                       SET status       = 'done',
+                           result       = ?,
+                           completed_at = ?,
+                           claim_lock   = NULL,
+                           claim_expires= NULL,
+                           worker_pid   = NULL,
+                           block_kind   = NULL,
+                           block_recurrences = 0
+                     WHERE id = ?
+                       AND status IN ('running', 'ready', 'blocked', 'review')
+                    """,
+                    (result, now, task_id),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE tasks
+                       SET status       = 'done',
+                           result       = ?,
+                           completed_at = ?,
+                           claim_lock   = NULL,
+                           claim_expires= NULL,
+                           worker_pid   = NULL,
+                           block_kind   = NULL,
+                           block_recurrences = 0
+                     WHERE id = ?
+                       AND status IN ('running', 'ready', 'blocked', 'review')
+                       AND current_run_id = ?
+                    """,
+                    (result, now, task_id, int(expected_run_id)),
+                )
+            if cur.rowcount != 1:
+                return False
+
+            if metadata is None:
+                metadata = {}
+            if not isinstance(metadata, dict):
+                metadata = {"_non_dict_metadata": metadata}
+            metadata = dict(metadata)
+            # Only stamp policy fields when the gate was engaged (inferred
+            # artifact body, explicit override, manifests, or warnings).
+            # Legacy summary-only completions keep metadata untouched so
+            # existing tool tests and handoffs stay byte-stable.
+            gate_engaged = bool(
+                required
+                or required_source is not None
+                or integrity_manifests
+                or integrity_warnings
+                or resolved_result_type
+            )
+            if gate_engaged:
+                metadata["artifact_required"] = required
+                if required_source:
+                    metadata["artifact_required_source"] = required_source
+            if resolved_result_type:
+                metadata["result_type"] = resolved_result_type
+            if integrity_manifests:
+                metadata["artifact_manifests"] = integrity_manifests
+                # Prefer durable stored paths on the artifacts list.
+                metadata["artifacts"] = [
+                    m["stored_path"] for m in integrity_manifests
                 ]
-                if cleaned_artifacts:
-                    completed_payload["artifacts"] = cleaned_artifacts
-        _append_event(
-            conn, task_id, "completed",
-            completed_payload,
-            run_id=run_id,
-        )
+            if integrity_warnings:
+                metadata["completion_warnings"] = list(
+                    metadata.get("completion_warnings") or []
+                ) + integrity_warnings
+
+            run_id = _end_run(
+                conn, task_id,
+                outcome="completed", status="done",
+                summary=summary if summary is not None else result,
+                metadata=metadata,
+            )
+            # If complete_task was called on a never-claimed task (ready or
+            # blocked → done with no run in flight), synthesize a
+            # zero-duration run so the handoff fields are persisted in
+            # attempt history instead of silently lost.
+            if run_id is None and (
+                summary or metadata or result or prior_status == "review"
+            ):
+                synth_summary = summary if summary is not None else result
+                synth_metadata = metadata
+                if prior_status == "review" and not synth_summary and not synth_metadata:
+                    synth_summary = "Review approved without additional evidence."
+                    synth_metadata = {
+                        "source_status": "review",
+                        "approval": "manual",
+                    }
+                run_id = _synthesize_ended_run(
+                    conn, task_id,
+                    outcome="completed",
+                    summary=synth_summary,
+                    metadata=synth_metadata,
+                )
+            # Carry the handoff summary in the event payload so gateway
+            # notifiers and dashboard WS consumers can render it without a
+            # second SQL round-trip. First line only, 400 char cap — the
+            # full summary stays on the run row.
+            event_summary = summary if summary is not None else result
+            if prior_status == "review" and not event_summary:
+                event_summary = "Review approved without additional evidence."
+            _ev_lines = (event_summary or "").strip().splitlines()
+            ev_summary = _ev_lines[0][:400] if _ev_lines else ""
+            completed_payload: dict = {
+                "result_len": len(result) if result else 0,
+                "summary": ev_summary or None,
+            }
+            if verified_cards:
+                completed_payload["verified_cards"] = verified_cards
+            # Carry artifact paths in the event payload so the gateway
+            # notifier can upload them as native attachments alongside the
+            # completion message. Workers pass these via
+            # ``kanban_complete(artifacts=[...])`` which stashes the list in
+            # ``metadata["artifacts"]`` — we promote it onto the event so
+            # consumers don't have to fetch the run row to find it.
+            if isinstance(metadata, dict):
+                md_artifacts = metadata.get("artifacts")
+                if isinstance(md_artifacts, (list, tuple)):
+                    cleaned_artifacts = [
+                        str(p).strip() for p in md_artifacts if isinstance(p, str) and str(p).strip()
+                    ]
+                    if cleaned_artifacts:
+                        completed_payload["artifacts"] = cleaned_artifacts
+            if integrity_manifests:
+                completed_payload["artifact_manifests"] = integrity_manifests
+            if integrity_warnings:
+                completed_payload["completion_warnings"] = integrity_warnings
+            if required or required_source is not None or integrity_manifests:
+                completed_payload["artifact_required"] = required
+            _append_event(
+                conn, task_id, "completed",
+                completed_payload,
+                run_id=run_id,
+            )
+            if integrity_warnings:
+                _append_event(
+                    conn, task_id, "completion_name_drift",
+                    {"warnings": integrity_warnings},
+                    run_id=run_id,
+                )
+    except CompletionIntegrityError as integrity_err:
+        # Emit auditable block event outside the rolled-back txn.
+        with write_txn(conn):
+            _append_event(
+                conn, task_id, "completion_blocked_artifact",
+                {
+                    "code": getattr(integrity_err, "code", "COMPLETE_ARTIFACT_MISSING"),
+                    "detail": str(integrity_err),
+                    "artifact_required": required,
+                    "required_source": required_source,
+                },
+            )
+        raise
+    except ArtifactPreservationError:
+        # Preserve existing behavior: no done transition (txn rolled back).
+        raise
     # Prose-scan the summary + result for t_<hex> references that do
     # not resolve. Advisory — does not block the completion. Runs in
     # its own txn so the completion itself is already durable by the
@@ -6913,6 +7410,79 @@ def specify_triage_task(
     return True
 
 
+_CARRY_FORWARD_MARKER = "Carried forward from the originating task:"
+_DELIVERABLE_LINE_RE = re.compile(
+    r"^\s*(?:absolute\s+)?(?:deliverables?|artifacts?)\s*:\s*(\S+)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_DEADLINE_LINE_RE = re.compile(r"^\s*deadline\s*:", re.IGNORECASE | re.MULTILINE)
+
+
+def inherit_operative_lines(
+    child_body: str, parent_body: str, *, child_id: str | None = None
+) -> str:
+    """Carry the parent's operative lines into a decomposed child body.
+
+    A decomposed child worker reads NOTHING but its own body, so the root's
+    deadline, deliverable path and standing constraints (HARD LAW / "do not
+    fabricate") must be materialized into every child at INSERT time. Enforcing
+    it in the decomposer PROMPT does not work: the model drops the lines even
+    when told to restate them, which shipped children with no zero-external-
+    contact constraint and no deadline.
+
+    Rules (each pinned by a test in phase-b/scripts/tests/
+    test_decompose_carry_forward.py):
+      * A child's OWN directive always wins — if the child already states a
+        deadline or a deliverable, the parent's competing one is NOT appended.
+      * Non-directive constraints (HARD LAW, "do not fabricate") carry even
+        when the child overrode the directives.
+      * An inherited deliverable path is stamped per-child so siblings never
+        write the same file (the duplicate-deliverable gate failure).
+      * An empty parent, or a child already carrying everything, is a no-op —
+        never double-stamp.
+    """
+    child = (child_body or "").strip()
+    parent = (parent_body or "").strip()
+    if not parent:
+        return child
+
+    child_has_deadline = bool(_DEADLINE_LINE_RE.search(child))
+    child_has_deliverable = bool(_DELIVERABLE_LINE_RE.search(child))
+
+    carried: list[str] = []
+    for line in parent.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        is_deadline = bool(_DEADLINE_LINE_RE.match(line))
+        is_deliverable = bool(_DELIVERABLE_LINE_RE.match(line))
+        if is_deadline and child_has_deadline:
+            continue  # child's own directive wins
+        if is_deliverable and child_has_deliverable:
+            continue  # child's own directive wins
+        if is_deliverable and child_id:
+            # Per-child stamp: siblings inheriting one path would all write the
+            # same file. Keep the directory and the extension so the path stays
+            # valid; suffix the stem with the child id.
+            match = _DELIVERABLE_LINE_RE.match(line)
+            if match:
+                path = match.group(1)
+                head, _, tail = path.rpartition(".")
+                if head:
+                    stamped = f"{head}-{child_id}.{tail}"
+                else:
+                    stamped = f"{path}-{child_id}"
+                line = line.replace(path, stamped)
+                stripped = line.strip()
+        if stripped in child:
+            continue  # already present verbatim — never double-stamp
+        carried.append(stripped)
+
+    if not carried:
+        return child
+    return f"{child}\n\n{_CARRY_FORWARD_MARKER}\n" + "\n".join(carried)
+
+
 def decompose_triage_task(
     conn: sqlite3.Connection,
     task_id: str,
@@ -7006,7 +7576,7 @@ def decompose_triage_task(
     child_ids: list[str] = []
     with write_txn(conn):
         root_row = conn.execute(
-            "SELECT id, status, tenant, workspace_kind, workspace_path "
+            "SELECT id, status, tenant, body, workspace_kind, workspace_path "
             "FROM tasks WHERE id = ?",
             (task_id,),
         ).fetchone()
@@ -7015,6 +7585,9 @@ def decompose_triage_task(
         if root_row["status"] != "triage":
             return None
         tenant = root_row["tenant"]
+        # Operative lines (deadline / deliverable / HARD LAW) are carried into
+        # every child below — a child worker reads only its own body.
+        root_body = root_row["body"] or ""
         # Children inherit the root's workspace by default so a fan-out
         # of a code-gen task lands in the parent's project dir/worktree
         # rather than throwaway scratch tmp dirs. A child dict can still
@@ -7029,7 +7602,14 @@ def decompose_triage_task(
         for idx, child in enumerate(children):
             new_id = _new_task_id()
             title = child["title"].strip()
-            body = child.get("body")
+            # Carry the root's operative lines in. Done at INSERT, not in the
+            # decomposer prompt, because the model drops them even when told
+            # to restate them (shipping children with no deadline and no
+            # zero-external-contact constraint). child_id stamps an inherited
+            # deliverable path so siblings never collide on one file.
+            body = inherit_operative_lines(
+                child.get("body") or "", root_body, child_id=new_id
+            )
             assignee = _canonical_assignee(child.get("assignee"))
             # Per-child override wins; otherwise inherit the root's
             # workspace. A child that sets workspace_kind without a path

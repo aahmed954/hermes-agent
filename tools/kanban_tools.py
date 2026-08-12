@@ -681,6 +681,27 @@ def _handle_complete(args: dict, **kw) -> str:
             pass
     created_cards = args.get("created_cards")
     artifacts = args.get("artifacts")
+    artifact_required = args.get("artifact_required")
+    result_type = args.get("result_type")
+    if artifact_required is not None and not isinstance(artifact_required, bool):
+        # Accept common string forms from models.
+        if isinstance(artifact_required, str):
+            low = artifact_required.strip().lower()
+            if low in {"true", "1", "yes"}:
+                artifact_required = True
+            elif low in {"false", "0", "no"}:
+                artifact_required = False
+            else:
+                return tool_error(
+                    f"artifact_required must be a boolean, got {artifact_required!r}"
+                )
+        else:
+            return tool_error(
+                f"artifact_required must be a boolean, got "
+                f"{type(artifact_required).__name__}"
+            )
+    if result_type is not None:
+        result_type = str(result_type).strip() or None
     if created_cards is not None:
         if isinstance(created_cards, str):
             # Accept a single id as a string for convenience.
@@ -771,6 +792,8 @@ def _handle_complete(args: dict, **kw) -> str:
                     result=result, summary=summary, metadata=metadata,
                     created_cards=created_cards,
                     expected_run_id=_worker_run_id(tid),
+                    artifact_required=artifact_required,
+                    result_type=result_type,
                 )
             except kb.ArtifactPreservationError as artifact_err:
                 return tool_error(
@@ -778,6 +801,16 @@ def _handle_complete(args: dict, **kw) -> str:
                     f"{artifact_err}. Your task is still in-flight and its "
                     f"scratch workspace was kept. Fix the artifact path or "
                     f"storage error, then retry kanban_complete with the same handoff."
+                )
+            except kb.CompletionIntegrityError as integrity_err:
+                code = getattr(integrity_err, "code", "COMPLETE_ARTIFACT_MISSING")
+                return tool_error(
+                    f"kanban_complete blocked ({code}): {integrity_err}. "
+                    f"Your task is still in-flight (no state change). "
+                    f"Provide artifacts=[absolute non-empty file paths] or "
+                    f"kanban_attach first, or pass artifact_required=false with "
+                    f"result_type in decision|routing|heartbeat|no-op-verification "
+                    f"for explicit non-artifact work, then retry."
                 )
             except kb.HallucinatedCardsError as hall_err:
                 # Structured rejection — surface the phantom ids so the
@@ -1843,7 +1876,35 @@ KANBAN_COMPLETE_SCHEMA = {
                     "on disk at completion. Files inside a managed scratch "
                     "workspace are copied to durable task attachments before "
                     "cleanup; a missing declared scratch artifact keeps the "
-                    "task in-flight so you can fix the path and retry."
+                    "task in-flight so you can fix the path and retry. "
+                    "For artifact-producing tasks (body contains "
+                    "DELIVERABLE/report/etc.), at least one valid artifact "
+                    "or prior kanban_attach is required or completion is rejected."
+                ),
+            },
+            "artifact_required": {
+                "type": "boolean",
+                "description": (
+                    "Explicit artifact policy override. When true, completion "
+                    "fails closed unless a verified non-empty artifact manifest "
+                    "or durable attachment exists. When false, pass a controlled "
+                    "result_type (decision/routing/heartbeat/no-op-verification) "
+                    "for non-artifact work. When omitted, inferred from task body "
+                    "artifact language."
+                ),
+            },
+            "result_type": {
+                "type": "string",
+                "enum": [
+                    "decision",
+                    "routing",
+                    "heartbeat",
+                    "no-op-verification",
+                ],
+                "description": (
+                    "Required when artifact_required=false. Classifies "
+                    "non-artifact completions so hollow deliverable cards "
+                    "cannot silently skip the integrity gate."
                 ),
             },
             "board": _board_schema_prop(),
