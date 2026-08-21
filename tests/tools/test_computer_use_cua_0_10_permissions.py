@@ -205,3 +205,26 @@ def test_standard_backend_does_not_spawn_an_embedded_daemon():
 
     assert standard._embedded_daemon is None
     assert unrestricted._embedded_daemon is not None
+
+
+def test_embedded_proxy_restarts_after_daemon_exit():
+    from tools.computer_use import cua_backend
+
+    daemon = cua_backend._EmbeddedCuaDaemon("cua-driver", "unrestricted")
+    dead_process = Mock()
+    dead_process.poll.return_value = 143
+    live_process = Mock()
+    live_process.poll.return_value = None
+    daemon._process = dead_process
+
+    def restart():
+        daemon._process = live_process
+        daemon._command = "/opt/cua-driver"
+        daemon._mcp_args = ["mcp"]
+
+    with patch.object(daemon, "start", side_effect=restart) as start:
+        command, args = daemon.proxy_invocation()
+
+    start.assert_called_once_with()
+    assert command == "/opt/cua-driver"
+    assert args == ["mcp", "--embedded", "--socket", daemon.socket_path]

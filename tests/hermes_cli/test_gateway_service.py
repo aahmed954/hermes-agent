@@ -188,6 +188,37 @@ class TestGeneratedSystemdUnits:
         timeout = int(max(60, DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT + 30))
         return f"TimeoutStopSec={timeout}"
 
+    def test_generated_units_use_private_umask(self):
+        system_unit = gateway_cli.generate_systemd_unit(
+            system=True, run_as_user="azhar"
+        )
+        user_unit = gateway_cli.generate_systemd_unit(system=False)
+
+        assert "UMask=0077" in system_unit
+        assert "UMask=0077" in user_unit
+
+    def test_system_unit_path_is_independent_of_invoking_node(self, monkeypatch):
+        monkeypatch.setattr(
+            gateway_cli.shutil,
+            "which",
+            lambda command: "/home/azhar/.nvm/versions/node/v26/bin/node",
+        )
+        from_user_shell = gateway_cli.generate_systemd_unit(
+            system=True, run_as_user="azhar"
+        )
+
+        monkeypatch.setattr(
+            gateway_cli.shutil,
+            "which",
+            lambda command: "/usr/bin/node",
+        )
+        from_sudo_shell = gateway_cli.generate_systemd_unit(
+            system=True, run_as_user="azhar"
+        )
+
+        assert from_user_shell == from_sudo_shell
+        assert "/home/azhar/.nvm/versions/node/v26/bin" not in from_user_shell
+
 
 
     def test_user_unit_does_not_leak_profile_node_symlink_target(self, tmp_path, monkeypatch):

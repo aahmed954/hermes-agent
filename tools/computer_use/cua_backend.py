@@ -256,13 +256,23 @@ def _computer_use_max_image_dimension() -> Optional[int]:
 def cua_driver_child_env(base_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     """Return the environment dict for spawning cua-driver.
 
-    Starts from ``base_env`` (defaults to ``os.environ``) and, when telemetry
-    is disabled (the default), injects ``CUA_DRIVER_RS_TELEMETRY_ENABLED=0``.
-    When the user has opted in, the var is left untouched so cua-driver uses
-    its own default. Used by every cua-driver spawn site (MCP backend, status,
-    doctor, install) so the policy is applied consistently.
+    Starts from ``base_env`` (defaults to ``os.environ``), applies explicit
+    headless-display overrides from ``computer_use.display`` and
+    ``computer_use.xauthority``, and injects the telemetry policy. Used by
+    every cua-driver spawn site (MCP backend, status, doctor, install) so the
+    settings stay consistent even when Hermes itself was launched over SSH
+    without ``DISPLAY``.
     """
     env = dict(base_env if base_env is not None else os.environ)
+    cfg = _computer_use_cfg()
+    display = cfg.get("display")
+    if isinstance(display, str) and display.strip():
+        env["DISPLAY"] = display.strip()
+    xauthority = cfg.get("xauthority")
+    if isinstance(xauthority, str) and xauthority.strip():
+        env["XAUTHORITY"] = os.path.expandvars(
+            os.path.expanduser(xauthority.strip())
+        )
     if _cua_telemetry_disabled():
         env[_CUA_TELEMETRY_ENV_VAR] = "0"
     return env
@@ -431,6 +441,16 @@ class _EmbeddedCuaDaemon:
     def start(self) -> None:
         if self._process is not None and self._process.poll() is None:
             return
+        self._process = None
+        self._stderr_thread = None
+        self._stderr_tail.clear()
+        if sys.platform != "win32" and os.path.exists(self.socket_path):
+            try:
+                os.remove(self.socket_path)
+            except OSError as exc:
+                raise RuntimeError(
+                    f"cannot remove stale embedded cua-driver socket: {exc}"
+                ) from exc
         from tools.environments.local import _sanitize_subprocess_env
 
         if not self._driver_cmd:
@@ -494,7 +514,9 @@ class _EmbeddedCuaDaemon:
 
     def proxy_invocation(self) -> Tuple[str, List[str]]:
         if self._process is None or self._process.poll() is not None:
-            raise RuntimeError("embedded cua-driver daemon is not running")
+            self.start()
+        if self._process is None or self._process.poll() is not None:
+            raise RuntimeError("embedded cua-driver daemon failed to restart")
         return self._command, [
             *self._mcp_args,
             "--embedded",

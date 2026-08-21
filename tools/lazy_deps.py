@@ -42,9 +42,11 @@ Security model:
   the venv in the first place. Compiled-wheel safety across image rebuilds
   is handled by an ABI/Python-version stamp on the target subdir (see
   :func:`_ensure_target_ready`).
-* **PyPI by package name only.** Specs may be ``"package>=1.0,<2"`` etc.
-  We do NOT support ``--index-url`` overrides, ``git+https://``, file:
-  paths, or any other input that could be hijacked by a malicious config.
+* **PyPI by package name, except immutable reviewed pins.** Specs may be
+  ``"package>=1.0,<2"`` etc. One source-controlled allowlist permits an exact
+  repository + 40-character commit when no patched release exists. Arbitrary
+  ``git+https://``, ``--index-url``, file paths, and config-provided URLs remain
+  forbidden.
 * **Allowlist.** Only specs that appear in :data:`LAZY_DEPS` can be
   installed via this path. A typo in feature name doesn't get the user
   install-anything semantics.
@@ -67,6 +69,7 @@ Adding a new backend:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -82,6 +85,17 @@ from typing import Any, Callable, Optional
 from hermes_cli._subprocess_compat import windows_hide_flags
 
 logger = logging.getLogger(__name__)
+
+_DISCORD_VOICE_VCS_SPEC = (
+    "discord.py[voice] @ git+https://github.com/Rapptz/discord.py.git@"
+    "5d74ed3e0ce5178cf454825bd5a71f0248738f54"
+)
+_TRUSTED_IMMUTABLE_VCS_SPECS = {
+    _DISCORD_VOICE_VCS_SPEC: (
+        "https://github.com/Rapptz/discord.py.git",
+        "5d74ed3e0ce5178cf454825bd5a71f0248738f54",
+    ),
+}
 
 
 # =============================================================================
@@ -173,6 +187,7 @@ LAZY_DEPS: dict[str, tuple[str, ...]] = {
     # tokenization) even though sherpa-onnx doesn't declare it.
     "wake.sherpa": (
         "sherpa-onnx==1.13.4",
+        "sherpa-onnx-core==1.13.4",
         "sentencepiece==0.2.2",
         "sounddevice==0.5.5",
         "numpy==2.4.3",
@@ -184,7 +199,7 @@ LAZY_DEPS: dict[str, tuple[str, ...]] = {
     ),
 
     # ─── Image generation backends ─────────────────────────────────────────
-    "image.fal": ("fal-client==0.13.1",),
+    "image.fal": ("fal-client==0.13.1", "msgpack==1.2.1"),  # CVE-2026-57585
 
     # ─── Memory providers ──────────────────────────────────────────────────
     "memory.honcho": ("honcho-ai==2.2.0",),
@@ -200,14 +215,18 @@ LAZY_DEPS: dict[str, tuple[str, ...]] = {
     "memory.mem0": ("mem0ai==2.0.10",),
 
     # ─── Messaging platforms (lazy-installable on demand) ──────────────────
-    "platform.telegram": ("python-telegram-bot[webhooks]==22.6",),
+    "platform.telegram": (
+        "python-telegram-bot[webhooks]==22.6",
+        "tornado==6.5.7",  # PYSEC-2026-3387/3388/3389 + GHSA-pw6j-qg29-8w7f
+    ),
     # brotlicffi gives aiohttp a working 2-arg Decompressor.process() for
     # Discord CDN's Brotli-encoded attachments. Without it, aiohttp falls
     # back to google's `Brotli` package (1-arg API), and any .txt/.md/.doc
     # uploaded to the Discord gateway fails to decode at att.read() with
     # "Can not decode content-encoding: br" — see #12511 / #15744.
     "platform.discord": (
-        "discord.py[voice]==2.7.1",
+        "discord.py[voice] @ git+https://github.com/Rapptz/discord.py.git@5d74ed3e0ce5178cf454825bd5a71f0248738f54",
+        "PyNaCl==1.6.2",  # GHSA-mrfv-m5wm-5w6w; requires reviewed commit above
         "brotlicffi==1.2.0.1",
         # discord.py pulls aiohttp transitively (>=3.7.4,<4) as its HTTP
         # backbone. Pin the patched floor here too so the lazy Discord path
@@ -277,14 +296,14 @@ LAZY_DEPS: dict[str, tuple[str, ...]] = {
     # for stripped/source-build installs that somehow dropped it. The vision
     # call site uses prompt=False so it can never raise a blocking input()
     # prompt mid-session (#40490).
-    "tool.vision": ("Pillow==12.2.0",),
+    "tool.vision": ("Pillow==12.3.0",),
     # Computer Use (cua-driver) — the MCP client SDK used to spawn and talk
     # to the cua-driver process over stdio. Matches the `mcp` / `computer-use`
     # extras in pyproject.toml. The one-liner installer pulls this in via
     # `[all]`; lazy-installing here covers lean / partial / broken-extra
     # installs so computer_use never dead-ends on `No module named 'mcp'`.
     "tool.computer_use": (
-        "mcp==1.26.0",
+        "mcp==1.28.1",
         "starlette==1.3.1",  # CVE-2026-48710 — keep in sync with pyproject [computer-use]
     ),
     # HF Agent Trace Viewer upload (hermes trace upload / /upload-trace).
@@ -534,11 +553,13 @@ def _unsupported_feature_reason(feature: str) -> Optional[str]:
 
 
 def _spec_is_safe(spec: str) -> bool:
-    """Reject pip specs that contain URLs, paths, or shell metacharacters."""
+    """Accept package specs and exact reviewed VCS pins; reject all other URLs."""
     if not spec or len(spec) > 200:
         return False
     if any(ch in spec for ch in (";", "|", "&", "`", "$", "\n", "\r", "\t", "\\")):
         return False
+    if spec in _TRUSTED_IMMUTABLE_VCS_SPECS:
+        return True
     if spec.startswith(("-", "/", ".")) or "://" in spec or "@" in spec:
         return False
     return bool(_SAFE_SPEC.match(spec))
@@ -583,7 +604,7 @@ def _is_satisfied(spec: str) -> bool:
     """
     pkg = _pkg_name_from_spec(spec)
     try:
-        from importlib.metadata import PackageNotFoundError, version
+        from importlib.metadata import PackageNotFoundError, distribution, version
     except ImportError:
         return False
     try:
@@ -592,6 +613,20 @@ def _is_satisfied(spec: str) -> bool:
         return False
     except Exception:
         return False
+
+    trusted_vcs = _TRUSTED_IMMUTABLE_VCS_SPECS.get(spec)
+    if trusted_vcs is not None:
+        expected_url, expected_commit = trusted_vcs
+        try:
+            metadata = json.loads(distribution(pkg).read_text("direct_url.json") or "")
+            vcs_info = metadata.get("vcs_info") or {}
+            return (
+                metadata.get("url") == expected_url
+                and vcs_info.get("vcs") == "git"
+                and vcs_info.get("commit_id") == expected_commit
+            )
+        except (PackageNotFoundError, AttributeError, TypeError, ValueError):
+            return False
 
     spec_tail = _specifier_from_spec(spec)
     if not spec_tail:

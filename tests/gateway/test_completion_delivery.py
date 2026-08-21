@@ -131,6 +131,32 @@ def test_unroutable_async_event_is_not_requeued_forever(
     assert isolated.empty()
 
 
+def test_unroutable_durable_async_event_is_terminally_dropped(isolated_registry):
+    event = _async_event("deleg_durable_unrouteable")
+    event["session_key"] = "20260711_unparseable_ui_session"
+    _persist_pending_completion(event)
+
+    adapter = SimpleNamespace(handle_message=AsyncMock())
+    runner = _runner(adapter)
+
+    result = asyncio.run(
+        runner._deliver_completion_notification("completion", dict(event))
+    )
+
+    assert result is None
+    adapter.handle_message.assert_not_awaited()
+    import sqlite3
+    from tools import async_delegation
+
+    with sqlite3.connect(str(async_delegation._db_path())) as conn:
+        row = conn.execute(
+            "SELECT delivery_state, delivery_claim FROM async_delegations "
+            "WHERE delegation_id=?",
+            (event["delegation_id"],),
+        ).fetchone()
+    assert row == ("dropped", None)
+
+
 def test_concurrent_claims_share_the_same_narrow_delivery_seam():
     """Concurrent consumers in one runner cannot both enter the adapter."""
     entered = asyncio.Event()

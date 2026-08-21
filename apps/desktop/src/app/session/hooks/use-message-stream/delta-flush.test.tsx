@@ -66,7 +66,7 @@ describe('useMessageStream delta flush scheduling', () => {
     vi.spyOn(performance, 'now').mockReturnValue(100)
     vi.spyOn(window, 'requestAnimationFrame').mockImplementation(() => 1)
     vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => undefined)
-    vi.spyOn(document, 'hasFocus').mockReturnValue(false)
+    vi.spyOn(window.document, 'hasFocus').mockReturnValue(false)
   })
 
   afterEach(() => {

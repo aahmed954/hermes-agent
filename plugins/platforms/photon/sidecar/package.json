@@ -7,19 +7,16 @@
   "main": "index.mjs",
   "scripts": {
     "start": "node index.mjs",
-    "postinstall": "node patch-spectrum-mixed-attachments.mjs"
+    "postinstall": "node verify-spectrum-native-mixed-content.mjs"
   },
   "engines": {
-    "node": ">=18.17"
+    "node": ">=22.22"
   },
   "dependencies": {
-    "spectrum-ts": "8.0.0"
+    "spectrum-ts": "12.6.0"
   },
   "overrides": {
     "protobufjs": "8.7.1",
-    "@opentelemetry/otlp-transformer": "0.218.0",
-    "@opentelemetry/otlp-exporter-base": "0.218.0",
-    "@opentelemetry/exporter-trace-otlp-http": "0.218.0",
-    "@opentelemetry/exporter-logs-otlp-http": "0.218.0"
+    "@opentelemetry/core": "2.8.0"
   }
 }

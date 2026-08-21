@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter } from 'react-router'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 // Radix Select calls scrollIntoView on its items when the content opens; jsdom
@@ -525,7 +525,9 @@ describe('ModelSettings MoA preset editor', () => {
       await openReferenceEditor()
 
       fireEvent.click(screen.getByRole('switch', { name: 'Enabled' }))
-      await vi.advanceTimersByTimeAsync(700)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(700)
+      })
 
       expect(saveMoaModels).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -546,7 +548,9 @@ describe('ModelSettings MoA preset editor', () => {
       await openReferenceEditor()
 
       fireEvent.click(screen.getByRole('switch', { name: 'Disable reference 1' }))
-      await vi.advanceTimersByTimeAsync(700)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(700)
+      })
 
       expect(saveMoaModels).toHaveBeenCalledWith(
         expect.objectContaining({

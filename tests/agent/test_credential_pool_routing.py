@@ -370,6 +370,13 @@ class TestFailureAttribution:
     """
 
     def _make_pool(self, tmp_path, monkeypatch, entries):
+        # CredentialPool intentionally auto-discovers Claude Code credentials
+        # from HOME. Sandbox both roots so this unit test can never read the
+        # developer's real ~/.claude or append it to the fixture pool.
+        user_home = tmp_path / "user-home"
+        user_home.mkdir(exist_ok=True)
+        monkeypatch.setenv("HOME", str(user_home))
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(user_home / ".claude"))
         monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
         hermes_home = tmp_path / "hermes"
         hermes_home.mkdir(parents=True, exist_ok=True)

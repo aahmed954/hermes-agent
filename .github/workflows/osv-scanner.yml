@@ -43,20 +43,50 @@ jobs:
     uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@9a498708959aeaef5ef730655706c5a1df1edbc2 # v2.3.8
     with:
       # Scan explicit lockfiles rather than recursing, so we only look at
-      # the three sources of truth and skip vendored / test / worktree dirs.
+      # the five scanner-supported sources of truth and skip vendored / test /
+      # worktree dirs. PEP 723 *.py.lock files are audited separately below by
+      # uv, because OSV Scanner cannot infer their adjacent-lockfile format.
       scan-args: |-
         --lockfile=uv.lock
         --lockfile=package-lock.json
         --lockfile=website/package-lock.json
+        --lockfile=plugins/platforms/photon/sidecar/package-lock.json
+        --lockfile=scripts/whatsapp-bridge/package-lock.json
       # The upstream reusable workflow uploads this exact file under its
       # fixed artifact name, which the wrapper downloads below.
       results-file-name: osv-results.sarif
       fail-on-vuln: false
 
+  audit-python-scripts:
+    name: Audit locked website generators
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Install uv with script-audit support
+        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # 8.2.0
+        with:
+          version: "0.11.29"
+
+      - name: Audit every PEP 723 script lock
+        env:
+          UV_PREVIEW_FEATURES: audit-command
+        run: |
+          set -euo pipefail
+          found=0
+          while IFS= read -r -d '' lock; do
+            script="${lock%.lock}"
+            uv audit --locked --script "$script"
+            found=$((found + 1))
+          done < <(find website/scripts -type f -name '*.py.lock' -print0)
+          test "$found" -gt 0
+
   emit-status:
     name: Emit review status
     runs-on: ubuntu-latest
-    needs: scan
+    needs: [scan, audit-python-scripts]
     if: always()
     outputs:
       review_status: ${{ steps.emit.outputs.review_status }}

@@ -52,6 +52,12 @@ _EXCLUDED_DIRS = {
     ".git",             # nested git dirs (profiles shouldn't have these, but safety)
     "node_modules",     # js deps — reinstalled on demand
     "backups",          # prior auto-backups — don't nest backups exponentially
+    "state-snapshots",  # quick snapshots may each contain state.db; full backup
+                        # already captures live state and must not recursively
+                        # archive every retained database copy
+    "chrome-debug",     # dedicated live CDP browser profile; machine-bound runtime
+                        # state with long-held Chromium database locks, not a
+                        # portable Hermes authority
     "checkpoints",      # session-local trajectory caches — regenerated per-session,
                         # session-hash-keyed so they don't port to another machine anyway
     # Python dependency trees (plugin / MCP-server venvs under HERMES_HOME) —
@@ -253,6 +259,13 @@ def _should_skip_backup_file(abs_path: Path, rel_path: Path, out_path: Path) -> 
 # SQLite safe copy
 # ---------------------------------------------------------------------------
 
+_SQLITE_BACKUP_PAGES = 1024
+_SQLITE_BACKUP_SLEEP_SECONDS = 0.1
+_SQLITE_BACKUP_CONNECT_TIMEOUT_SECONDS = 1.0
+_SQLITE_BACKUP_IDLE_TIMEOUT_SECONDS = 30.0
+_SQLITE_BACKUP_TOTAL_TIMEOUT_SECONDS = 3600.0
+
+
 def _safe_copy_db(src: Path, dst: Path) -> bool:
     """Copy a SQLite database safely using the backup() API.
 
@@ -263,9 +276,59 @@ def _safe_copy_db(src: Path, dst: Path) -> bool:
     conn = None
     backup_conn = None
     try:
-        conn = sqlite3.connect(f"file:{src}?mode=ro", uri=True)
-        backup_conn = sqlite3.connect(str(dst))
-        conn.backup(backup_conn)
+        conn = sqlite3.connect(
+            f"file:{src}?mode=ro",
+            uri=True,
+            timeout=_SQLITE_BACKUP_CONNECT_TIMEOUT_SECONDS,
+            isolation_level=None,
+        )
+        # Pin one read snapshot before the incremental backup loop.  Without
+        # this transaction, an external commit between page batches makes
+        # SQLite restart the entire online backup; a high-churn multi-process
+        # state.db can then livelock forever.  The explicit transaction keeps
+        # the source view stable while retaining finite page batches, progress
+        # callbacks, and the idle/total watchdogs below.
+        conn.execute("BEGIN")
+        # Fail quickly on a persistent exclusive lock before entering
+        # sqlite3_backup_init(), where CPython may otherwise wait without a
+        # useful progress callback.  This read also establishes the snapshot.
+        conn.execute("PRAGMA schema_version").fetchone()
+        backup_conn = sqlite3.connect(
+            str(dst),
+            timeout=_SQLITE_BACKUP_CONNECT_TIMEOUT_SECONDS,
+        )
+        started_at = time.monotonic()
+        last_progress_at = started_at
+
+        def _progress(status: int, remaining: int, total: int) -> None:
+            nonlocal last_progress_at
+            now = time.monotonic()
+            # SQLITE_OK means the preceding backup step copied a page batch.
+            # On a live WAL database, concurrent commits can increase ``total``
+            # and ``remaining`` or restart the count, so requiring a new
+            # all-time-low remaining value falsely labels active copying idle.
+            # SQLITE_BUSY/LOCKED callbacks intentionally do not reset the idle
+            # clock; the independent total ceiling still bounds endless churn.
+            if status in {sqlite3.SQLITE_OK, sqlite3.SQLITE_DONE}:
+                last_progress_at = now
+            if now - started_at > _SQLITE_BACKUP_TOTAL_TIMEOUT_SECONDS:
+                raise TimeoutError(
+                    f"SQLite backup exceeded {_SQLITE_BACKUP_TOTAL_TIMEOUT_SECONDS:.0f}s "
+                    f"(remaining={remaining}, total={total}, status={status})"
+                )
+            if now - last_progress_at > _SQLITE_BACKUP_IDLE_TIMEOUT_SECONDS:
+                raise TimeoutError(
+                    f"SQLite backup made no progress for "
+                    f"{_SQLITE_BACKUP_IDLE_TIMEOUT_SECONDS:.0f}s "
+                    f"(remaining={remaining}, total={total}, status={status})"
+                )
+
+        conn.backup(
+            backup_conn,
+            pages=_SQLITE_BACKUP_PAGES,
+            progress=_progress,
+            sleep=_SQLITE_BACKUP_SLEEP_SECONDS,
+        )
         return True
     except Exception as exc:
         logger.warning("SQLite safe copy failed for %s: %s", src, exc)
@@ -501,6 +564,42 @@ def _format_size(nbytes: int) -> str:
     return f"{nbytes:.1f} TB"
 
 
+def _set_private_mode(path: Path, *, directory: bool = False) -> None:
+    """Force private POSIX permissions for secret-bearing backup state."""
+    if os.name == "posix":
+        path.chmod(0o700 if directory else 0o600)
+
+
+_ZIP_SOURCE_RACE_ATTEMPTS = 3
+_ZIP_SOURCE_RACE_SLEEP_SECONDS = 0.01
+
+
+def _write_zip_member_with_race_retry(
+    zf: zipfile.ZipFile,
+    source: Path,
+    arcname: str,
+) -> tuple[int, bool]:
+    """Write one live source file, retrying atomic replacement races.
+
+    Returns ``(captured_bytes, vanished)``.  A final ``FileNotFoundError`` is
+    classified as a benign live-tree change only when the source is still
+    absent after retries.  Permission errors and every other I/O failure are
+    raised so callers retain their strict incomplete-backup behavior.
+    """
+    for attempt in range(_ZIP_SOURCE_RACE_ATTEMPTS):
+        try:
+            zf.write(source, arcname=arcname)
+            return zf.getinfo(arcname).file_size, False
+        except FileNotFoundError:
+            if attempt + 1 < _ZIP_SOURCE_RACE_ATTEMPTS:
+                time.sleep(_ZIP_SOURCE_RACE_SLEEP_SECONDS)
+                continue
+            if not source.exists():
+                return 0, True
+            raise
+    raise AssertionError("zip source retry loop exhausted without a result")
+
+
 def run_backup(args) -> None:
     """Create a zip backup of the Hermes home directory."""
     hermes_root = get_default_hermes_root()
@@ -591,9 +690,11 @@ def run_backup(args) -> None:
 
     total_bytes = 0
     errors = []
+    vanished_sources: list[str] = []
     t0 = time.monotonic()
 
     with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        _set_private_mode(out_path)
         for i, (abs_path, rel_path) in enumerate(files_to_add, 1):
             try:
                 # Safe copy for SQLite databases (handles WAL mode)
@@ -615,8 +716,13 @@ def run_backup(args) -> None:
                         errors.append(f"  {rel_path}: SQLite safe copy failed")
                         continue
                 else:
-                    zf.write(abs_path, arcname=str(rel_path))
-                    total_bytes += abs_path.stat().st_size
+                    captured_bytes, vanished = _write_zip_member_with_race_retry(
+                        zf, abs_path, str(rel_path)
+                    )
+                    if vanished:
+                        vanished_sources.append(str(rel_path))
+                        continue
+                    total_bytes += captured_bytes
             except (PermissionError, OSError, ValueError) as exc:
                 errors.append(f"  {rel_path}: {exc}")
                 continue
@@ -630,12 +736,18 @@ def run_backup(args) -> None:
         # blobs), so a straight zf.write is fine.
         for abs_path, arcname in external_to_add:
             try:
-                zf.write(abs_path, arcname=arcname)
-                total_bytes += abs_path.stat().st_size
+                captured_bytes, vanished = _write_zip_member_with_race_retry(
+                    zf, abs_path, arcname
+                )
+                if vanished:
+                    vanished_sources.append(arcname)
+                    continue
+                total_bytes += captured_bytes
             except (PermissionError, OSError, ValueError) as exc:
                 errors.append(f"  {arcname}: {exc}")
                 continue
 
+    _set_private_mode(out_path)
     elapsed = time.monotonic() - t0
     zip_size = out_path.stat().st_size
 
@@ -668,6 +780,17 @@ def run_backup(args) -> None:
         print("\n  Excluded directories:")
         for d in sorted(skipped_dirs):
             print(f"    {d}/")
+
+    if vanished_sources:
+        noun = "source file" if len(vanished_sources) == 1 else "source files"
+        print(
+            f"\n  Live-tree changes ({len(vanished_sources)} {noun} vanished "
+            "after scan; retried and omitted):"
+        )
+        for path in vanished_sources[:10]:
+            print(f"    {path}")
+        if len(vanished_sources) > 10:
+            print(f"    ... and {len(vanished_sources) - 10} more")
 
     if errors:
         print(f"\n  Warnings ({len(errors)} files skipped):")
@@ -1060,7 +1183,19 @@ def create_quick_snapshot(
     ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     snap_id = f"{ts}-{label}" if label else ts
     snap_dir = root / snap_id
-    snap_dir.mkdir(parents=True, exist_ok=True)
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _set_private_mode(root, directory=True)
+    snap_dir.mkdir(exist_ok=True, mode=0o700)
+    _set_private_mode(snap_dir, directory=True)
+
+    def _ensure_snapshot_parent(path: Path) -> None:
+        """Create and secure every directory below this snapshot root."""
+        relative = path.relative_to(snap_dir)
+        current = snap_dir
+        for part in relative.parts:
+            current /= part
+            current.mkdir(exist_ok=True, mode=0o700)
+            _set_private_mode(current, directory=True)
 
     manifest: Dict[str, int] = {}  # rel_path -> file size
     failed_dbs: list[str] = []  # present *.db that could not be snapshotted
@@ -1093,7 +1228,7 @@ def create_quick_snapshot(
                         oversized_skipped.append(sub_rel)
                     continue
                 dst = snap_dir / sub_rel
-                dst.parent.mkdir(parents=True, exist_ok=True)
+                _ensure_snapshot_parent(dst.parent)
                 try:
                     # Route SQLite DBs through the WAL-safe backup() path so a
                     # board DB with an open WAL (the gateway may hold it at
@@ -1113,6 +1248,7 @@ def create_quick_snapshot(
                             continue
                     else:
                         shutil.copy2(sub, dst)
+                    _set_private_mode(dst)
                     manifest[sub_rel] = dst.stat().st_size
                 except (OSError, PermissionError) as exc:
                     logger.warning("Could not snapshot %s: %s", sub_rel, exc)
@@ -1127,7 +1263,7 @@ def create_quick_snapshot(
             continue
 
         dst = snap_dir / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_snapshot_parent(dst.parent)
 
         try:
             if src.suffix == ".db":
@@ -1145,6 +1281,7 @@ def create_quick_snapshot(
                     continue
             else:
                 shutil.copy2(src, dst)
+            _set_private_mode(dst)
             manifest[rel] = dst.stat().st_size
         except (OSError, PermissionError) as exc:
             logger.warning("Could not snapshot %s: %s", rel, exc)
@@ -1187,8 +1324,10 @@ def create_quick_snapshot(
         "failed_dbs": failed_dbs,
         "oversized_skipped": oversized_skipped,
     }
-    with open(snap_dir / "manifest.json", "w", encoding="utf-8") as f:
+    manifest_path = snap_dir / "manifest.json"
+    with open(manifest_path, "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)
+    _set_private_mode(manifest_path)
 
     # Auto-prune. Defaults preserve historical manual /snapshot behavior; callers
     # with known high-churn safety snapshots (for example pre-update) can pass a
@@ -1516,6 +1655,7 @@ def _write_full_zip_backup(out_path: Path, hermes_root: Path) -> Optional[Path]:
     sqlite_snapshot_failed = False
     try:
         with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            _set_private_mode(out_path)
             for abs_path, rel_path in files_to_add:
                 try:
                     if abs_path.suffix == ".db":
@@ -1539,7 +1679,14 @@ def _write_full_zip_backup(out_path: Path, hermes_root: Path) -> Optional[Path]:
                         finally:
                             tmp_db.unlink(missing_ok=True)
                     else:
-                        zf.write(abs_path, arcname=str(rel_path))
+                        _, vanished = _write_zip_member_with_race_retry(
+                            zf, abs_path, str(rel_path)
+                        )
+                        if vanished:
+                            logger.debug(
+                                "Source vanished during full-zip backup: %s",
+                                rel_path,
+                            )
                 except (PermissionError, OSError, ValueError) as exc:
                     logger.debug("Skipping %s in zip backup: %s", rel_path, exc)
                     continue
@@ -1633,7 +1780,8 @@ def create_pre_update_backup(
 
     backup_dir = _pre_update_backup_dir(hermes_root)
     try:
-        backup_dir.mkdir(parents=True, exist_ok=True)
+        backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _set_private_mode(backup_dir, directory=True)
     except OSError as exc:
         logger.warning("Could not create pre-update backup dir %s: %s", backup_dir, exc)
         return None
@@ -1710,7 +1858,8 @@ def create_pre_migration_backup(
     # update-backup listing pick up pre-migration archives too.
     backup_dir = _pre_update_backup_dir(hermes_root)
     try:
-        backup_dir.mkdir(parents=True, exist_ok=True)
+        backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _set_private_mode(backup_dir, directory=True)
     except OSError as exc:
         logger.warning("Could not create pre-migration backup dir %s: %s", backup_dir, exc)
         return None

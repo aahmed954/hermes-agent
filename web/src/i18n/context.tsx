@@ -51,6 +51,8 @@ const RTL_LOCALES = new Set<Locale>(["ar"]);
 // countries (English ≠ GB, Portuguese ≠ PT, Spanish ≠ ES, Chinese variants ≠
 // any single jurisdiction). Endonyms are unambiguous and avoid the political
 // mismapping that flag pairings inevitably create.
+// Shared picker metadata is intentionally colocated with the provider.
+// eslint-disable-next-line react-refresh/only-export-components
 export const LOCALE_META: Record<Locale, { name: string }> = {
   en: { name: "English" },
   zh: { name: "简体中文" },
@@ -131,6 +133,8 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   );
 }
 
+// Context hook and provider intentionally share this module.
+// eslint-disable-next-line react-refresh/only-export-components
 export function useI18n() {
   return useContext(I18nContext);
 }

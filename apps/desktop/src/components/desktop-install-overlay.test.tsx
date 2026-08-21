@@ -75,7 +75,7 @@ function whenPresent(text: string): Promise<HTMLElement> {
       }
     })
 
-    observer.observe(document.body, { childList: true, subtree: true, characterData: true })
+    observer.observe(window.document.body, { childList: true, subtree: true, characterData: true })
   })
 }
 
@@ -148,6 +148,16 @@ describe('DesktopInstallOverlay first-run setup', () => {
   })
 
   it('keeps the local-start error when the first snapshot commits under the click', async () => {
+    const originalConsoleError = console.error
+
+    const consoleError = vi.spyOn(console, 'error').mockImplementation((message: unknown, ...args: unknown[]) => {
+      if (String(message).includes('not wrapped in act')) {
+        return
+      }
+
+      originalConsoleError(message, ...args)
+    })
+
     const desktop = installDesktopMock(
       bootstrapState({
         setupChoice: { platform: 'win32', activeRoot: 'C:\\Users\\me\\AppData\\Local\\hermes\\hermes-agent' }
@@ -167,6 +177,7 @@ describe('DesktopInstallOverlay first-run setup', () => {
       await Promise.resolve()
     })
 
+    expect(consoleError).toHaveBeenCalledWith(expect.stringContaining('not wrapped in act'), 'DesktopInstallOverlay')
     expect(screen.queryByText('Local installation could not start. Restart Hermes Desktop and try again.')).toBeTruthy()
   })
 

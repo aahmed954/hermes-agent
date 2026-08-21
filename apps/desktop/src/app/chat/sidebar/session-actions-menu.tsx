@@ -1,6 +1,6 @@
 import { useStore } from '@nanostores/react'
 import type * as React from 'react'
-import { useEffect, useRef, useState } from 'react'
+import { Fragment, useEffect, useRef, useState } from 'react'
 
 import { openSession } from '@/app/open-session'
 import {
@@ -317,11 +317,11 @@ function useSessionActions({
   ]
 
   const renderItems = (kit: MenuKit) => (
-    <>
+    <Fragment key="session-actions-items">
       {openItems.map(item => renderActionItem(kit, item))}
-      {openItems.length > 0 && <kit.Separator />}
+      {openItems.length > 0 && <kit.Separator key="open-separator" />}
       {identityItems.map(item => renderActionItem(kit, item))}
-      <kit.Sub>
+      <kit.Sub key="appearance-submenu">
         <kit.SubTrigger disabled={!sessionId}>
           <Codicon name="symbol-color" size="0.875rem" />
           <span>{t.sidebar.projects.menuAppearance}</span>
@@ -340,18 +340,18 @@ function useSessionActions({
         onCopyError={err => notifyError(err, r.copyIdFailed)}
         text={sessionId}
       />
-      <kit.Separator />
+      <kit.Separator key="copy-separator" />
       {workItems.map(item => renderActionItem(kit, item))}
       {tabCloseItems.length > 0 && (
-        <>
+        <Fragment key="tab-close-actions">
           <kit.Separator />
           {tabCloseItems.map(item => renderActionItem(kit, item))}
-        </>
+        </Fragment>
       )}
-      <kit.Separator />
+      <kit.Separator key="danger-separator" />
       {dangerItems.map(item => renderActionItem(kit, item))}
       {onHideTabBar && (
-        <>
+        <Fragment key="hide-tab-bar-action">
           <kit.Separator />
           {renderActionItem(kit, {
             disabled: false,
@@ -362,9 +362,9 @@ function useSessionActions({
               onHideTabBar()
             }
           })}
-        </>
+        </Fragment>
       )}
-    </>
+    </Fragment>
   )
 
   const renameDialog = (

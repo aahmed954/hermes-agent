@@ -28,7 +28,7 @@ import { cn } from "@/lib/utils";
 import { Copy, PanelRight, RotateCcw, X } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { useSearchParams } from "react-router-dom";
+import { useSearchParams } from "react-router";
 
 import { ChatSidebar } from "@/components/ChatSidebar";
 import { ChatSessionList } from "@/components/ChatSessionList";
@@ -172,6 +172,8 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
   // stays true.
   const [hasActivated, setHasActivated] = useState(isActive);
   useEffect(() => {
+    // One-way lifecycle latch: the persistent PTY must survive route changes.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     setHasActivated((prev) => latchChatActivation(prev, isActive));
   }, [isActive]);
   const [searchParams, setSearchParams] = useSearchParams();
@@ -299,6 +301,7 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     () => buildTerminalTheme(terminalBg, terminalFg),
     [terminalBg, terminalFg],
   );
+  const terminalThemeRef = useRef(terminalTheme);
 
   // The dashboard keeps ChatPage mounted persistently so the PTY survives tab
   // switches. That is great for ordinary /chat navigation, but it means query
@@ -504,7 +507,7 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
       // Browser-embedded chat runs the TUI in inline mode. Keep transcript
       // history in xterm.js so the browser wheel can scroll it directly.
       scrollback: 5000,
-      theme: terminalTheme,
+      theme: terminalThemeRef.current,
     });
     termRef.current = term;
 
@@ -977,25 +980,6 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
       // follow up with the authoritative measurement — at worst Ink
       // reflows once after the PTY boots, which is imperceptible.
       ws.send(`\x1b[RESIZE:${term.cols};${term.rows}]`);
-      // One-shot: a ?learn=<text> param (set by the Skills page "Learn a
-      // skill" panel) is typed into the composer as a /learn command once the
-      // PTY is up. /learn resolves via command.dispatch → a normal agent turn,
-      // so this reuses the existing composer path — no special PTY protocol.
-      const learnSeed = searchParams.get("learn");
-      if (learnSeed) {
-        const next = new URLSearchParams(searchParams);
-        next.delete("learn");
-        setSearchParams(next, { replace: true });
-        const cmd = `/learn ${learnSeed}`.trim();
-        // Delay so Ink's composer has mounted and grabbed focus before input.
-        setTimeout(() => {
-          try {
-            wsRef.current?.send(cmd + "\r");
-          } catch {
-            /* PTY not ready / closed — user can retype */
-          }
-        }, 800);
-      }
     };
 
     // Session resume: Ink's two-pass virtual scroll floods the PTY with
@@ -1227,6 +1211,29 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     reconnectNonce,
   ]);
 
+  // One-shot `/learn` delivery is independent of PTY construction. ChatPage is
+  // persistent, so the query param can arrive while an existing socket is open.
+  const learnSeed = searchParams.get("learn");
+  useEffect(() => {
+    if (!isActive || !learnSeed || ptyState !== "open") return;
+    setSearchParams(
+      (previous) => {
+        const next = new URLSearchParams(previous);
+        next.delete("learn");
+        return next;
+      },
+      { replace: true },
+    );
+    const timer = setTimeout(() => {
+      try {
+        wsRef.current?.send(`/learn ${learnSeed}`.trim() + "\r");
+      } catch {
+        /* PTY closed between readiness and delivery — user can retype */
+      }
+    }, 800);
+    return () => clearTimeout(timer);
+  }, [isActive, learnSeed, ptyState, setSearchParams]);
+
   // When the user returns to the chat tab (isActive: false → true), the
   // terminal host just transitioned from display:none to display:flex.
   // ResizeObserver won't fire on that kind of style-driven box change —
@@ -1325,6 +1332,7 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
   // Keep the live xterm theme in sync when the active theme's terminal
   // colors change (e.g. user switches to a custom YAML theme mid-session).
   useEffect(() => {
+    terminalThemeRef.current = terminalTheme;
     const term = termRef.current;
     if (!term) return;
     term.options.theme = terminalTheme;

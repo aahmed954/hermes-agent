@@ -72,10 +72,11 @@ describe('MarkdownImage media routing', () => {
     expect(container.querySelector('img')).toBeNull()
   })
 
-  it('still renders an <img> for an image source', () => {
+  it('still renders an <img> for an image source', async () => {
     const { container } = render(<MarkdownImage alt="pic" src="file:///tmp/pic.png" />)
 
     expect(container.querySelector('video')).toBeNull()
     expect(container.querySelector('audio')).toBeNull()
+    await waitFor(() => expect(container.querySelector('img')).not.toBeNull())
   })
 })

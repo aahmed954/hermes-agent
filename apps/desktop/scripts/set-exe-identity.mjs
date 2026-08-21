@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // set-exe-identity.mjs — stamp the Hermes icon + version metadata onto the
-// built Hermes.exe using rcedit, completely decoupled from electron-builder's
+// built Hermes.exe using resedit, completely decoupled from electron-builder's
 // signing path.
 //
 // WHY THIS EXISTS
@@ -13,10 +13,10 @@
 // try to extract winCodeSign.
 //
 // The cost of disabling signAndEditExecutable is that electron-builder also
-// skips rcedit, so the unpacked Hermes.exe keeps the stock Electron icon and
+// skips resource editing, so the unpacked Hermes.exe keeps the stock Electron icon and
 // "Electron" taskbar name. This script restores the icon + identity by calling
-// rcedit DIRECTLY. rcedit is a pure PE resource editor: no signing, no certs,
-// no winCodeSign, no symlinks.
+// resedit directly. resedit is a pure-JavaScript PE resource editor: no
+// signing, no certificates, no winCodeSign archive, no Wine, and no symlinks.
 //
 // HOW IT RUNS
 // -----------
@@ -31,20 +31,21 @@
 //   node scripts/set-exe-identity.mjs <path-to-Hermes.exe>
 //
 // Exits 0 on success, non-zero on failure when run as a CLI. As a hook,
-// stampExeIdentity() resolves on success and rejects on failure; the caller
-// (after-pack.mjs) swallows the rejection so a stamp failure never fails an
-// otherwise-good build (worst case: stock icon, not a broken app).
+// stampExeIdentity() resolves on success and rejects on failure. after-pack.mjs
+// deliberately propagates that rejection: a package must never succeed while
+// silently retaining the stock Electron identity.
 
 import { resolve, join } from 'node:path'
 import { existsSync } from 'node:fs'
+import { readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 
-import { rcedit } from 'rcedit'
+import { Data, NtExecutable, NtExecutableResource, Resource } from 'resedit'
 
 import { isMain } from './utils.mjs'
 
 // Stamp the Hermes icon + identity onto `exe`. Resolves on success, throws on
 // failure. `desktopRoot` defaults to this script's package root so the icon and
-// the rcedit dependency resolve regardless of cwd.
+// the resedit dependency resolve regardless of cwd.
 async function stampExeIdentity(exe, desktopRoot = resolve(import.meta.dirname, '..')) {
   if (!exe || !existsSync(exe)) {
     throw new Error(`target exe not found: ${exe}`)
@@ -59,15 +60,61 @@ async function stampExeIdentity(exe, desktopRoot = resolve(import.meta.dirname, 
   console.log(`[set-exe-identity] stamping ${exe}`)
   console.log(`[set-exe-identity] icon: ${icon}`)
 
-  await rcedit(exe, {
-    icon,
-    'version-string': {
+  const input = await readFile(exe)
+  const executable = NtExecutable.from(input)
+  const resources = NtExecutableResource.from(executable)
+  const versionInfoList = Resource.VersionInfo.fromEntries(resources.entries)
+  const versionInfo = versionInfoList[0] || Resource.VersionInfo.createEmpty()
+  const languages = versionInfo.getAllLanguagesForStringValues()
+  const language = languages[0] || { lang: 0x0409, codepage: 1200 }
+  const packageMetadata = JSON.parse(
+    await readFile(join(desktopRoot, 'package.json'), 'utf8')
+  )
+  const versionMatch = /^(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?(?:[-+].*)?$/.exec(
+    packageMetadata.version
+  )
+  if (!versionMatch) {
+    throw new Error(`invalid desktop package version: ${packageMetadata.version}`)
+  }
+  const windowsVersion = versionMatch.slice(1, 5).map(value => Number(value || 0))
+  if (windowsVersion.some(value => value > 0xffff)) {
+    throw new Error(`desktop package version exceeds Windows limits: ${packageMetadata.version}`)
+  }
+
+  versionInfo.setFileVersion(...windowsVersion, language.lang)
+  versionInfo.setProductVersion(...windowsVersion, language.lang)
+
+  versionInfo.setStringValues(
+    language,
+    {
       ProductName: 'Hermes',
       FileDescription: 'Hermes',
       CompanyName: 'Nous Research',
-      LegalCopyright: 'Copyright (c) 2026 Nous Research'
+      LegalCopyright: 'Copyright (c) 2026 Nous Research',
+      InternalName: 'Hermes',
+      OriginalFilename: 'Hermes.exe'
     }
-  })
+  )
+  versionInfo.outputToResourceEntries(resources.entries)
+
+  const iconFile = Data.IconFile.from(await readFile(icon))
+  Resource.IconGroupEntry.replaceIconsForResource(
+    resources.entries,
+    1,
+    language.lang,
+    iconFile.icons.map(item => item.data)
+  )
+  resources.outputResource(executable)
+
+  const output = Buffer.from(executable.generate())
+  const temporaryExe = `${exe}.hermes-resource-edit-${process.pid}.tmp`
+  const { mode } = await stat(exe)
+  try {
+    await writeFile(temporaryExe, output, { mode })
+    await rename(temporaryExe, exe)
+  } finally {
+    await rm(temporaryExe, { force: true })
+  }
 
   console.log('[set-exe-identity] done — Hermes icon + identity stamped')
 }

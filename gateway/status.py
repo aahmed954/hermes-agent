@@ -580,8 +580,10 @@ def _build_pid_record() -> dict:
     }
 
 
-def _build_runtime_status_record() -> dict[str, Any]:
-    payload = _build_pid_record()
+def _build_runtime_status_record(
+    current_record: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    payload = dict(current_record or _build_pid_record())
     payload.update({
         "gateway_state": "starting",
         "exit_reason": None,
@@ -991,14 +993,27 @@ def write_runtime_status(
 ) -> None:
     """Persist gateway runtime health information for diagnostics/status."""
     path = _get_runtime_status_path()
-    payload = _read_json_file(path) or _build_runtime_status_record()
-    previous_payload = copy.deepcopy(payload)
+    persisted_payload = _read_json_file(path)
     current_record = _build_pid_record()
+    same_process = bool(
+        persisted_payload
+        and persisted_payload.get("pid") == current_record.get("pid")
+        and "start_time" in persisted_payload
+        and persisted_payload.get("start_time") == current_record.get("start_time")
+    )
+    payload = (
+        persisted_payload
+        if same_process and persisted_payload is not None
+        else _build_runtime_status_record(current_record)
+    )
+    previous_payload = copy.deepcopy(persisted_payload or {})
     payload.setdefault("platforms", {})
     payload["kind"] = current_record["kind"]
     payload["pid"] = current_record["pid"]
     payload["argv"] = current_record["argv"]
     payload["start_time"] = current_record["start_time"]
+    if "hermes_home" in current_record:
+        payload["hermes_home"] = current_record["hermes_home"]
     payload["updated_at"] = _utc_now_iso()
 
     if gateway_state is not _UNSET:

@@ -2864,6 +2864,11 @@ DEFAULT_CONFIG = {
 
     # Computer Use (cua-driver) toolset settings.
     "computer_use": {
+        # Optional X11 overrides for headless/SSH-launched Hermes processes.
+        # Leave unset on a normal desktop. When set, every cua-driver child
+        # (tool backend, status, doctor, install) receives the same display.
+        "display": None,
+        "xauthority": None,
         # cua-driver ships with anonymous usage telemetry (PostHog) ENABLED
         # by default upstream. Hermes disables it for our users unless they
         # explicitly opt in here. When false (default), Hermes sets

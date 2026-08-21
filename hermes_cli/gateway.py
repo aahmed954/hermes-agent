@@ -2758,12 +2758,14 @@ def generate_systemd_unit(system: bool = False, run_as_user: str | None = None) 
 
     path_entries = _build_service_path_dirs()
     resolved_node = shutil.which("node")
-    if resolved_node:
+    if resolved_node and not system:
         # Use the directory where ``node`` is *found on PATH*, NOT the
         # symlink's resolved target. ``~/.local/bin/node`` is often a symlink
         # into a specific profile's node install (e.g. profiles/jarvis/node/
         # bin/node); calling .resolve() here would chase that symlink and bake
-        # one profile's node path into *every* profile's service unit. That
+        # one profile's node path into *every* profile's user service unit. System
+        # units are generated under both the target user and sudo's secure PATH,
+        # so they must not encode this invocation-dependent directory at all.
         # cross-profile leak makes systemd_unit_is_current() perpetually false,
         # so each gateway rewrites its unit + daemon-reload on every boot. Using
         # the symlink's own parent keeps the generated unit profile-agnostic.
@@ -2825,6 +2827,7 @@ Environment="LOGNAME={username}"
 Environment="PATH={sane_path}"
 Environment="VIRTUAL_ENV={venv_dir}"
 Environment="HERMES_HOME={hermes_home}"
+UMask=0077
 Restart=always
 RestartSec=5
 RestartForceExitStatus={GATEWAY_SERVICE_RESTART_EXIT_CODE}
@@ -2863,6 +2866,7 @@ WorkingDirectory={working_dir}
 Environment="PATH={sane_path}"
 Environment="VIRTUAL_ENV={venv_dir}"
 Environment="HERMES_HOME={hermes_home}"
+UMask=0077
 Restart=always
 RestartSec=5
 RestartForceExitStatus={GATEWAY_SERVICE_RESTART_EXIT_CODE}

@@ -30,6 +30,10 @@ import { cn } from "@/lib/utils";
 export function LanguageSwitcher({ collapsed = false, dropUp = false }: LanguageSwitcherProps) {
   const { locale, setLocale, t } = useI18n();
   const [open, setOpen] = useState(false);
+  const [dropdownPosition, setDropdownPosition] = useState<{
+    bottom: number;
+    left: number;
+  }>();
   const containerRef = useRef<HTMLDivElement>(null);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const narrowViewport = useBelowBreakpoint(640);
@@ -61,12 +65,23 @@ export function LanguageSwitcher({ collapsed = false, dropUp = false }: Language
   const current = LOCALE_META[locale];
   const allLocales = Object.entries(LOCALE_META) as Array<[Locale, typeof current]>;
   const sheetTitle = t.language.switchTo;
+  const toggleOpen = () => {
+    if (!open && dropUp && !useMobileSheet) {
+      const rect = containerRef.current?.getBoundingClientRect();
+      setDropdownPosition(
+        rect
+          ? { bottom: window.innerHeight - rect.top + 4, left: rect.left }
+          : undefined,
+      );
+    }
+    setOpen((value) => !value);
+  };
 
   return (
     <div ref={containerRef} className="relative inline-flex">
       <Button
         ghost
-        onClick={() => setOpen((v) => !v)}
+        onClick={toggleOpen}
         title={t.language.switchTo}
         aria-label={t.language.switchTo}
         aria-haspopup="listbox"
@@ -104,7 +119,6 @@ export function LanguageSwitcher({ collapsed = false, dropUp = false }: Language
       )}
 
       {open && !useMobileSheet && (() => {
-        const rect = containerRef.current?.getBoundingClientRect();
         const dropdown = (
           <div
             ref={dropdownRef}
@@ -115,9 +129,7 @@ export function LanguageSwitcher({ collapsed = false, dropUp = false }: Language
             )}
             role="listbox"
             style={
-              dropUp && rect
-                ? { bottom: window.innerHeight - rect.top + 4, left: rect.left }
-                : undefined
+              dropUp ? dropdownPosition : undefined
             }
           >
             <LanguageSwitcherOptions

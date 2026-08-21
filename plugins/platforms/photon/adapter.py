@@ -1558,8 +1558,7 @@ class PhotonAdapter(BasePlatformAdapter):
                 )
         # A `hermes update` that bumps the spectrum-ts pin rewrites
         # package-lock.json but never reinstalls node_modules, so the sidecar
-        # spawns against stale deps and dies on every reconnect (the v8 patch
-        # script can't find @spectrum-ts/imessage/dist that only v8 ships).
+        # could otherwise spawn against stale dependencies on every reconnect.
         # Self-heal by reinstalling when the lockfile is newer than npm's
         # install marker. Runs off the event loop so a cold install can't
         # freeze every other platform's traffic.
@@ -1586,37 +1585,37 @@ class PhotonAdapter(BasePlatformAdapter):
         # discord/whatsapp adapters use for their sidecar spawns.
         from hermes_cli._subprocess_compat import windows_hide_flags
 
+        # Verify the installed SDK contract on every launch. This is read-only
+        # (Hermes never rewrites node_modules) and runs off the shared event
+        # loop so a slow Node spawn cannot stall unrelated platform traffic.
         try:
-            # Off the event loop, for the same reason the dep reinstall above
-            # hops to a thread: this spawns node and *waits* for it (up to 10s).
-            # Run inline it holds the shared gateway loop for that whole window,
-            # so every other platform's traffic stalls — and _start_sidecar runs
-            # on every reconnect (connect(is_reconnect=True)), not just startup,
-            # so the stall recurs on a live gateway.
-            patch = await asyncio.to_thread(
+            verification = await asyncio.to_thread(
                 subprocess.run,  # noqa: S603
                 [
                     self._node_bin,
-                    str(_sidecar_dir() / "patch-spectrum-mixed-attachments.mjs"),
+                    str(_sidecar_dir() / "verify-spectrum-native-mixed-content.mjs"),
                     str(_sidecar_dir()),
                 ],
                 capture_output=True,
-                text=True, encoding='utf-8', errors='replace',
+                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=10,
                 check=False,
-                # Windows: suppress the brief console flash this short-lived
-                # node patch run would otherwise pop on every sidecar start.
                 creationflags=windows_hide_flags(),
             )
-            if patch.returncode != 0:
-                raise RuntimeError((patch.stderr or patch.stdout or "").strip())
-            if patch.stderr.strip():
-                logger.debug("[photon] %s", patch.stderr.strip())
         except Exception as exc:
-            logger.warning(
-                "[photon] failed to apply Spectrum mixed attachment patch: %s",
-                exc,
+            raise RuntimeError(
+                "Photon Spectrum native mixed-content verification could not run"
+            ) from exc
+        if verification.returncode != 0:
+            detail = (verification.stderr or verification.stdout or "").strip()
+            raise RuntimeError(
+                "Photon Spectrum native mixed-content verification failed"
+                + (f": {detail}" if detail else "")
             )
+        if verification.stderr.strip():
+            logger.debug("[photon] %s", verification.stderr.strip())
 
         self._sidecar_proc = subprocess.Popen(  # noqa: S603
             [self._node_bin, str(_sidecar_dir() / "index.mjs")],

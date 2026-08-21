@@ -21,7 +21,7 @@ Create, merge, split, fill, and secure PDF files.
 | License | Proprietary. LICENSE.txt has complete terms |
 | Platforms | linux, macos, windows |
 | Tags | `PDF`, `Documents`, `Forms`, `Office`, `Productivity` |
-| Related skills | [`ocr-and-documents`](/docs/user-guide/skills/bundled/productivity/productivity-ocr-and-documents), [`nano-pdf`](/docs/user-guide/skills/bundled/productivity/productivity-nano-pdf), [`docx`](/docs/user-guide/skills/bundled/productivity/productivity-docx), [`xlsx`](/docs/user-guide/skills/bundled/productivity/productivity-xlsx) |
+| Related skills | [`ocr-and-documents`](productivity-ocr-and-documents.md), [`nano-pdf`](productivity-nano-pdf.md), [`docx`](productivity-docx.md), [`xlsx`](productivity-xlsx.md) |
 
 ## Reference: full SKILL.md
 

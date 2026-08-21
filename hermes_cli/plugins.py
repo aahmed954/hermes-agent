@@ -1174,12 +1174,25 @@ class PluginContext:
             display_name,
         )
 
-    def register_hook(self, hook_name: str, callback: Callable) -> None:
+    def register_hook(
+        self,
+        hook_name: str,
+        callback: Callable,
+        *,
+        fail_closed: bool = False,
+    ) -> None:
         """Register a lifecycle hook callback.
 
         Unknown hook names produce a warning but are still stored so
-        forward-compatible plugins don't break.
+        forward-compatible plugins don't break. ``fail_closed=True`` is an
+        explicit policy contract supported only by ``pre_tool_call``: if that
+        callback raises, Hermes synthesizes a block directive instead of
+        silently skipping the failed guard. Observer hooks remain fail-open.
         """
+        if fail_closed and hook_name != "pre_tool_call":
+            raise ValueError(
+                "fail_closed=True is supported only for pre_tool_call hooks"
+            )
         if hook_name not in VALID_HOOKS:
             logger.warning(
                 "Plugin '%s' registered unknown hook '%s' "
@@ -1189,6 +1202,10 @@ class PluginContext:
                 ", ".join(sorted(VALID_HOOKS)),
             )
         self._manager._hooks.setdefault(hook_name, []).append(callback)
+        if fail_closed:
+            self._manager._fail_closed_hook_owners.setdefault(hook_name, {})[
+                id(callback)
+            ] = self.manifest.name
         logger.debug("Plugin %s registered hook: %s", self.manifest.name, hook_name)
 
     # -- middleware registration -------------------------------------------
@@ -1270,6 +1287,10 @@ class PluginManager:
     def __init__(self) -> None:
         self._plugins: Dict[str, LoadedPlugin] = {}
         self._hooks: Dict[str, List[Callable]] = {}
+        # Explicit critical-policy hooks. Ordinary plugin hooks remain
+        # fail-open; only a pre_tool_call callback registered with
+        # fail_closed=True synthesizes a block when its callback crashes.
+        self._fail_closed_hook_owners: Dict[str, Dict[int, str]] = {}
         self._middleware: Dict[str, List[Callable]] = {}
         self._plugin_tool_names: Set[str] = set()
         self._plugin_platform_names: Set[str] = set()
@@ -1311,6 +1332,7 @@ class PluginManager:
         if force:
             self._plugins.clear()
             self._hooks.clear()
+            self._fail_closed_hook_owners.clear()
             self._middleware.clear()
             self._plugin_tool_names.clear()
             self._plugin_platform_names.clear()
@@ -1943,6 +1965,19 @@ class PluginManager:
                     getattr(cb, "__name__", repr(cb)),
                     exc,
                 )
+                owner = self._fail_closed_hook_owners.get(hook_name, {}).get(
+                    id(cb)
+                )
+                if owner and hook_name == "pre_tool_call":
+                    results.append(
+                        {
+                            "action": "block",
+                            "message": (
+                                "BLOCKED: fail-closed pre_tool_call hook from "
+                                f"plugin '{owner}' failed"
+                            ),
+                        }
+                    )
         return results
 
     def has_hook(self, hook_name: str) -> bool:

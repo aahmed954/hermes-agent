@@ -86,6 +86,8 @@ interface ChatSidebarProps {
  * can be tested without reading component source text. See
  * ``chat-sidebar-session-params.test.ts``.
  */
+// Pure protocol helper exported for unit tests; it is not a React component.
+// eslint-disable-next-line react-refresh/only-export-components
 export function sidecarSessionCreateParams(profile?: string): Record<string, unknown> {
   return {
     close_on_disconnect: true,
@@ -300,8 +302,22 @@ export function ChatSidebar({
   // Seed the badge on mount and re-read it whenever the sockets are rebuilt
   // (a profile/channel switch bumps `version`).
   useEffect(() => {
-    refreshEffectiveModel();
-  }, [refreshEffectiveModel, version]);
+    let cancelled = false;
+    void api
+      .getModelInfo(profile)
+      .then((r) => {
+        if (cancelled) return;
+        if (r?.model) setEffectiveModel(String(r.model));
+        setSupportsReasoning(!!r?.capabilities?.supports_reasoning);
+        setModelRefreshKey((key) => key + 1);
+      })
+      .catch(() => {
+        // Best-effort: keep the last known label rather than blanking it.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [profile, version]);
 
   const reconnect = useCallback(() => {
     setError(null);

@@ -669,9 +669,15 @@ function WhatsAppOnboardingPanel({
   const [tick, setTick] = useState(0);
 
   useEffect(() => {
-    if (!setup && phase === "idle" && configuredMode) {
-      setMode(configuredMode);
-    }
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (!cancelled && !setup && phase === "idle" && configuredMode) {
+        setMode(configuredMode);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [configuredMode, phase, setup]);
 
   const updateQr = useCallback(async (payload?: string | null) => {

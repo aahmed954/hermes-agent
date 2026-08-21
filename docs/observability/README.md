@@ -46,8 +46,17 @@ The plugin manager injects this field into every hook payload:
 telemetry_schema_version = "hermes.observer.v1"
 ```
 
-Hook callbacks are fail-open. Hermes catches callback exceptions, logs a
-warning, and keeps the agent loop running.
+Hook callbacks are fail-open by default. Hermes catches callback exceptions,
+logs a warning, and keeps the agent loop running. A critical policy plugin can
+opt one `pre_tool_call` callback into fail-closed dispatch:
+
+```python
+ctx.register_hook("pre_tool_call", enforce_policy, fail_closed=True)
+```
+
+If that callback raises, Hermes synthesizes a `block` directive instead of
+silently skipping the failed guard. The option is intentionally rejected for
+observer-only hooks; their failure semantics remain fail-open.
 
 Most observer hook return values are ignored. The exceptions are older
 behavior-affecting hooks:

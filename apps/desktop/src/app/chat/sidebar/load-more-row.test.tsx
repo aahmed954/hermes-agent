@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { SidebarLoadMoreRow } from './load-more-row'
@@ -48,7 +48,7 @@ describe('SidebarLoadMoreRow', () => {
     const onClick = vi.fn()
     render(<SidebarLoadMoreRow onClick={onClick} step={0} />)
 
-    screen.getByRole('button', { name: 'Load more' }).click()
+    fireEvent.click(screen.getByRole('button', { name: 'Load more' }))
     expect(onClick).toHaveBeenCalledOnce()
   })
 })

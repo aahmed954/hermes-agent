@@ -317,6 +317,22 @@ real headless Chromium and is the right answer for web-only tasks.
 
 ## Configuration
 
+On a headless Linux host where Xvfb is managed separately from Hermes, pin
+the display in `config.yaml` so CLI, gateway, desktop/SSH, doctor, and private
+YOLO daemons all spawn cua-driver against the same X server:
+
+```yaml
+computer_use:
+  display: ":99"
+  xauthority: "/home/user/.Xauthority"
+```
+
+Leave both values unset on a normal desktop. Explicit values override the
+parent process environment only for cua-driver children; they do not change
+the shell's global `DISPLAY`. This is especially important for
+`approvals.mode: off`: unrestricted sessions use a private embedded daemon,
+so that daemon cannot inherit the machine-wide service's environment.
+
 Override the driver binary path (tests / CI / local builds):
 
 ```

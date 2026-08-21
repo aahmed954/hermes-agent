@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["pyyaml==6.0.3"]
+# ///
 """Extract skill metadata into website/static/api/skills.json for the Skills Hub page.
 
 Two data sources:

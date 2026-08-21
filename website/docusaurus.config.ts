@@ -1,6 +1,7 @@
 import {themes as prismThemes} from 'prism-react-renderer';
 import type {Config} from '@docusaurus/types';
 import type * as Preset from '@docusaurus/preset-classic';
+import normalizeDocLinks from './src/remark/normalize-doc-links.mjs';
 
 const config: Config = {
   title: 'Hermes Agent',
@@ -105,6 +106,7 @@ const config: Config = {
           routeBasePath: '/',  // Docs at the root of /docs/
           sidebarPath: './sidebars.ts',
           editUrl: 'https://github.com/NousResearch/hermes-agent/edit/main/website/',
+          beforeDefaultRemarkPlugins: [normalizeDocLinks],
         },
         blog: false,
         theme: {

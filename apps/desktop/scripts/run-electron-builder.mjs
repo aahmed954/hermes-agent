@@ -9,6 +9,13 @@ import path from "node:path"
 import { spawnSync } from "node:child_process"
 import { createRequire } from "node:module"
 
+import {
+  computeElectronBuilderArgs,
+  requestedTargetPlatforms,
+  shouldUseLocalElectronDist,
+} from "./run-electron-builder-lib.mjs"
+import { isMain } from "./utils.mjs"
+
 const require = createRequire(import.meta.url)
 
 function electronDistDir() {
@@ -36,23 +43,43 @@ function electronBuilderCli() {
   return path.join(path.dirname(pkgJson), rel)
 }
 
-const dist = electronDistDir()
-const args = []
-if (dist && fs.existsSync(distBinary(dist))) {
-  args.push(`-c.electronDist=${dist}`)
-} else {
-  console.warn(
-    "[run-electron-builder] no local electron dist; electron-builder will fetch " +
-      "via @electron/get (electronVersion + ELECTRON_MIRROR)."
-  )
-}
-args.push(...process.argv.slice(2))
+function main(argv = process.argv.slice(2)) {
+  const dist = electronDistDir()
+  const hasBinary = dist ? fs.existsSync(distBinary(dist)) : false
+  const useLocalDist = shouldUseLocalElectronDist({
+    argv,
+    hostPlatform: process.platform,
+  })
+  const args = computeElectronBuilderArgs({
+    argv,
+    dist,
+    hasBinary,
+    hostPlatform: process.platform,
+  })
 
-const result = spawnSync(process.execPath, [electronBuilderCli(), ...args], {
-  stdio: "inherit",
-})
-if (result.error) {
-  console.error(`[run-electron-builder] spawn failed: ${result.error.message}`)
-  process.exit(1)
+  if (!dist || !hasBinary) {
+    console.warn(
+      "[run-electron-builder] no local electron dist; electron-builder will fetch " +
+        "via @electron/get (electronVersion + ELECTRON_MIRROR)."
+    )
+  } else if (!useLocalDist) {
+    const targets = [...requestedTargetPlatforms(argv)].join(", ")
+    console.warn(
+      `[run-electron-builder] cross-target build requested (${targets}); skipping host ` +
+        "electronDist so electron-builder can fetch the target platform via @electron/get."
+    )
+  }
+
+  const result = spawnSync(process.execPath, [electronBuilderCli(), ...args], {
+    stdio: "inherit",
+  })
+  if (result.error) {
+    console.error(`[run-electron-builder] spawn failed: ${result.error.message}`)
+    return 1
+  }
+  return result.status == null ? 1 : result.status
 }
-process.exit(result.status == null ? 1 : result.status)
+
+if (isMain(import.meta.url)) {
+  process.exit(main())
+}

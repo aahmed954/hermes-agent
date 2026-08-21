@@ -13,6 +13,7 @@ Sidebar is updated to nest all per-skill pages under Skills → Bundled / Option
 """
 
 from __future__ import annotations
+import os
 import re
 from collections import defaultdict
 from pathlib import Path
@@ -23,6 +24,15 @@ import yaml
 REPO = Path(__file__).resolve().parent.parent.parent
 DOCS = REPO / "website" / "docs"
 SKILLS_PAGES = DOCS / "user-guide" / "skills"
+LOCALIZED_DOCS = (
+    REPO
+    / "website"
+    / "i18n"
+    / "zh-Hans"
+    / "docusaurus-plugin-content-docs"
+    / "current"
+)
+LOCALIZED_SKILLS_PAGES = LOCALIZED_DOCS / "user-guide" / "skills"
 
 SKILL_SOURCES = [
     ("bundled", REPO / "skills"),
@@ -32,6 +42,11 @@ SKILL_SOURCES = [
 # Pages the user had previously hand-written in user-guide/skills/.
 # We leave these alone (they get first-class sidebar treatment separately).
 HAND_WRITTEN = {"google-workspace.md"}
+
+GENERATED_PAGE_MARKER = (
+    "{/* This page is auto-generated from the skill's SKILL.md by "
+    "website/scripts/generate-skill-docs.py. Edit the source SKILL.md, not this page. */}"
+)
 
 
 _FENCE_RE = re.compile(r"^(?P<indent>\s*)(?P<fence>```+|~~~+)", re.MULTILINE)
@@ -325,6 +340,74 @@ def sidebar_doc_id(meta: dict[str, Any]) -> str:
     return f"user-guide/skills/{meta['source_kind']}/{meta['category']}/{page_id(meta)}"
 
 
+def related_skill_href(source_meta: dict[str, Any], target_meta: dict[str, Any]) -> str:
+    """Return a portable file-path link from one generated skill page to another."""
+    source_dir = page_output_path(source_meta).parent
+    target = page_output_path(target_meta)
+    return Path(os.path.relpath(target, start=source_dir)).as_posix()
+
+
+_LOCALIZED_SKILL_LINK_RE = re.compile(
+    r"\[(?P<label>[^\]]+)\]\("
+    r"(?:/docs)?/user-guide/skills/(?:bundled|optional)/[^)\s]+\)"
+)
+
+
+def _skill_name_from_label(label: str) -> str:
+    return re.sub(r"[`*_~]", "", label).strip()
+
+
+def refresh_localized_skill_links(
+    content: str, skill_index: dict[str, dict[str, Any]]
+) -> str:
+    """Point localized generated links at current pages without rewriting prose."""
+
+    def replace(match: re.Match[str]) -> str:
+        label = match.group("label")
+        target_meta = skill_index.get(_skill_name_from_label(label))
+        if target_meta is None:
+            return label
+        route = f"/{sidebar_doc_id(target_meta)}"
+        return f"[{label}]({route})"
+
+    return _LOCALIZED_SKILL_LINK_RE.sub(replace, content)
+
+
+def refresh_localized_catalog(
+    content: str, skill_index: dict[str, dict[str, Any]]
+) -> str:
+    """Refresh generated catalog routes and drop rows for removed skills."""
+    output: list[str] = []
+    for line in content.splitlines(keepends=True):
+        match = _LOCALIZED_SKILL_LINK_RE.search(line)
+        if match and line.lstrip().startswith("|"):
+            name = _skill_name_from_label(match.group("label"))
+            if name not in skill_index:
+                continue
+        output.append(refresh_localized_skill_links(line, skill_index))
+    return "".join(output)
+
+
+def remove_stale_generated_pages(
+    expected_paths: set[Path], *, root: Path | None = None
+) -> list[Path]:
+    """Delete obsolete generated pages while preserving every hand-authored file."""
+    root = root or SKILLS_PAGES
+    removed: list[Path] = []
+    for path in sorted(root.rglob("*")):
+        if path.suffix not in {".md", ".mdx"} or path in expected_paths:
+            continue
+        try:
+            prefix = path.read_text(encoding="utf-8")[:1024]
+        except OSError:
+            continue
+        if GENERATED_PAGE_MARKER not in prefix:
+            continue
+        path.unlink()
+        removed.append(path)
+    return removed
+
+
 def render_skill_page(
     meta: dict[str, Any],
     fm: dict[str, Any],
@@ -395,10 +478,7 @@ def render_skill_page(
             if skill_index is not None:
                 target_meta = skill_index.get(r)
             if target_meta is not None:
-                href = (
-                    f"/docs/user-guide/skills/{target_meta['source_kind']}"
-                    f"/{target_meta['category']}/{page_id(target_meta)}"
-                )
+                href = related_skill_href(meta, target_meta)
                 link_parts.append(f"[`{r}`]({href})")
             else:
                 link_parts.append(f"`{r}`")
@@ -429,7 +509,7 @@ def render_skill_page(
         f'description: "{fm_desc}"\n'
         "---\n"
         "\n"
-        "{/* This page is auto-generated from the skill's SKILL.md by website/scripts/generate-skill-docs.py. Edit the source SKILL.md, not this page. */}\n"
+        f"{GENERATED_PAGE_MARKER}\n"
         "\n"
         f"# {display_name}\n"
         "\n"
@@ -746,8 +826,10 @@ def main():
 
     # Write per-skill pages
     written = 0
+    expected_paths: set[Path] = set()
     for meta, parsed in entries:
         out_path = page_output_path(meta)
+        expected_paths.add(out_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         content = render_skill_page(
             meta, parsed["frontmatter"], parsed["body"], skill_index=skill_index
@@ -755,6 +837,31 @@ def main():
         out_path.write_text(content, encoding="utf-8")
         written += 1
     print(f"Wrote {written} per-skill pages under {SKILLS_PAGES}")
+    removed = remove_stale_generated_pages(expected_paths)
+    print(f"Removed {len(removed)} stale generated skill pages")
+
+    localized_expected_paths = {
+        LOCALIZED_SKILLS_PAGES / path.relative_to(SKILLS_PAGES)
+        for path in expected_paths
+    }
+    localized_removed = remove_stale_generated_pages(
+        localized_expected_paths, root=LOCALIZED_SKILLS_PAGES
+    )
+    localized_updated = 0
+    for path in sorted(localized_expected_paths):
+        if not path.exists():
+            continue
+        content = path.read_text(encoding="utf-8")
+        if GENERATED_PAGE_MARKER not in content[:1024]:
+            continue
+        refreshed = refresh_localized_skill_links(content, skill_index)
+        if refreshed != content:
+            path.write_text(refreshed, encoding="utf-8")
+            localized_updated += 1
+    print(
+        f"Refreshed {localized_updated} and removed {len(localized_removed)} "
+        "localized generated skill pages"
+    )
 
     # Regenerate catalogs
     bundled_catalog = build_catalog_md_bundled(entries)
@@ -764,6 +871,16 @@ def main():
     optional_catalog = build_catalog_md_optional(entries)
     (DOCS / "reference" / "optional-skills-catalog.md").write_text(optional_catalog, encoding="utf-8")
     print("Updated reference/optional-skills-catalog.md")
+
+    for catalog_name in ("skills-catalog.md", "optional-skills-catalog.md"):
+        localized_catalog = LOCALIZED_DOCS / "reference" / catalog_name
+        if not localized_catalog.exists():
+            continue
+        content = localized_catalog.read_text(encoding="utf-8")
+        refreshed = refresh_localized_catalog(content, skill_index)
+        if refreshed != content:
+            localized_catalog.write_text(refreshed, encoding="utf-8")
+            print(f"Refreshed localized reference/{catalog_name}")
 
     # Update sidebar
     write_sidebar(entries)

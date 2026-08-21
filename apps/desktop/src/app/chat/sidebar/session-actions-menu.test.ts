@@ -70,13 +70,20 @@ describe('renameSessionPreferringRpc', () => {
   it('falls back to REST when the RPC fails (e.g. socket mid-reconnect)', async () => {
     $selectedStoredSessionId.set(STORED_ID)
     $activeSessionId.set(RUNTIME_ID)
-    request.mockRejectedValueOnce(new Error('not connected'))
+    const rpcError = new Error('not connected')
+    const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    request.mockRejectedValueOnce(rpcError)
 
-    const result = await renameSessionPreferringRpc(STORED_ID, 'My branch', 'work')
+    try {
+      const result = await renameSessionPreferringRpc(STORED_ID, 'My branch', 'work')
 
-    expect(request).toHaveBeenCalledOnce()
-    expect(renameSession).toHaveBeenCalledWith(STORED_ID, 'My branch', 'work')
-    expect(result.title).toBe('rest-title')
+      expect(request).toHaveBeenCalledOnce()
+      expect(renameSession).toHaveBeenCalledWith(STORED_ID, 'My branch', 'work')
+      expect(result.title).toBe('rest-title')
+      expect(consoleWarn).toHaveBeenCalledWith('session.title RPC rename failed; falling back to REST', rpcError)
+    } finally {
+      consoleWarn.mockRestore()
+    }
   })
 
   it('uses REST for a non-active row (background/persisted session)', async () => {

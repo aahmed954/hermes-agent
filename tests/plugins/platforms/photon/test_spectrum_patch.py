@@ -1,4 +1,4 @@
-"""Regression tests for Hermes' Spectrum mixed text+attachment workaround."""
+"""Regression tests for Spectrum's native mixed text+attachment contract."""
 
 from __future__ import annotations
 
@@ -13,7 +13,8 @@ import urllib.request
 from pathlib import Path
 
 
-_PATCHER = Path("plugins/platforms/photon/sidecar/patch-spectrum-mixed-attachments.mjs")
+_SIDECAR = Path("plugins/platforms/photon/sidecar")
+_VERIFIER = _SIDECAR / "verify-spectrum-native-mixed-content.mjs"
 
 
 def _sidecar_env(port: int) -> dict[str, str]:
@@ -32,23 +33,13 @@ def _free_port() -> int:
         return sock.getsockname()[1]
 
 
-def _write_sidecar_fixture(tmp_path: Path, *, sdk_available: bool) -> Path:
+def _write_sidecar_fixture(tmp_path: Path) -> Path:
     sidecar = tmp_path / "sidecar"
     sidecar.mkdir()
-    shutil.copyfile("plugins/platforms/photon/sidecar/index.mjs", sidecar / "index.mjs")
-    # index.mjs imports sibling helper modules — copy every non-patch .mjs so
-    # the fixture keeps working as helpers are extracted from index.mjs.
-    for helper in Path("plugins/platforms/photon/sidecar").glob("*.mjs"):
-        if helper.name in ("index.mjs", "patch-spectrum-mixed-attachments.mjs"):
+    for source in _SIDECAR.glob("*.mjs"):
+        if source.name == _VERIFIER.name:
             continue
-        shutil.copyfile(helper, sidecar / helper.name)
-    (sidecar / "patch-spectrum-mixed-attachments.mjs").write_text(
-        "export function patchSpectrumTs() { throw new Error('forced patch failure'); }\n",
-        encoding="utf-8",
-    )
-
-    if not sdk_available:
-        return sidecar
+        shutil.copyfile(source, sidecar / source.name)
 
     package = sidecar / "node_modules" / "spectrum-ts"
     (package / "providers").mkdir(parents=True)
@@ -78,21 +69,25 @@ def _write_sidecar_fixture(tmp_path: Path, *, sdk_available: bool) -> Path:
             export const voice = value => value;
             export const text = value => value;
             export const markdown = value => value;
+            export const richlink = value => value;
             export const typing = value => value;
+            export const poll = value => value;
             """
         ).lstrip(),
         encoding="utf-8",
     )
     (package / "providers" / "imessage.js").write_text(
-        "export function imessage() { return {}; }\nimessage.config = () => ({});\n",
+        "export function imessage() { return {}; }\n"
+        "imessage.config = () => ({});\n"
+        "imessage.effect = { message: {} };\n"
+        "export const effect = () => ({});\n",
         encoding="utf-8",
     )
     return sidecar
 
 
-def test_sidecar_patch_failure_still_reaches_health_endpoint(tmp_path: Path) -> None:
-    """The compatibility patch is optional when the SDK itself remains usable."""
-    sidecar = _write_sidecar_fixture(tmp_path, sdk_available=True)
+def test_sidecar_reaches_health_without_runtime_dependency_patch(tmp_path: Path) -> None:
+    sidecar = _write_sidecar_fixture(tmp_path)
     port = _free_port()
     proc = subprocess.Popen(
         ["node", "index.mjs"],
@@ -119,159 +114,82 @@ def test_sidecar_patch_failure_still_reaches_health_endpoint(tmp_path: Path) -> 
                 if proc.poll() is not None or time.monotonic() >= deadline:
                     raise
                 time.sleep(0.05)
-
         assert payload["ok"] is True
         assert proc.poll() is None
     finally:
         proc.terminate()
         _, stderr = proc.communicate(timeout=5)
 
-    assert "forced patch failure" in stderr
+    assert "mixed attachment patch" not in stderr.lower()
 
 
-def _tabify(src: str) -> str:
-    """Convert the fixture's two-space indentation to the tab indentation that
-    spectrum-ts ships in `@spectrum-ts/imessage/dist`, so the patch anchors
-    (which match tabs) apply exactly as they do against a real install."""
-    out = []
-    for line in src.split("\n"):
-        stripped = line.lstrip(" ")
-        indent = len(line) - len(stripped)
-        out.append("\t" * (indent // 2) + " " * (indent % 2) + stripped)
-    return "\n".join(out)
-
-
-# A faithful, *executable* slice of spectrum-ts 8.x's iMessage inbound mapper:
-# the two functions the patch rewrites (`rebuildFromAppleMessage` for
-# `space.getMessage`, `toInboundMessages` for the live stream), plus stubs of
-# the helpers they close over. Mirrors the published shape — tab-indented (via
-# `_tabify`), `const ... = async` declarations, single-line builder calls — so
-# the anchors exercise the real code path, and exporting the two functions lets
-# the test assert runtime behavior rather than only string shape.
-_SPECTRUM_IMESSAGE_FIXTURE = """
-const formatChildId = (partIndex, parentGuid) => `p:${partIndex}/${parentGuid}`;
-const asText = (text) => ({ type: "text", text });
-const asCustom = (message) => ({ type: "custom" });
-const asProviderGroup = (items) => ({ type: "group", items });
-const messageAttachments = (message) => message.content.attachments ?? [];
-const buildMessageBase = (message, chatGuidHint, timestamp, phone) => ({ direction: "inbound", sender: { id: "s" }, space: { id: "sp", type: "dm", phone }, timestamp });
-const buildAttachmentMessage = async (client, base, info, id, partIndex, parentId) => {
-  const msg = { ...base, id, content: { type: "attachment", id: info.guid }, partIndex };
-  if (parentId !== void 0) msg.parentId = parentId;
-  return msg;
-};
-const cacheMessage = (cache, message) => { cache.set(message.id, message); };
-const rebuildFromAppleMessage = async (client, message, phone, chatGuidHint) => {
-  const messageGuidStr = message.guid;
-  const base = buildMessageBase(message, chatGuidHint, message.dateCreated ?? /* @__PURE__ */ new Date(), phone);
-  const attachments = messageAttachments(message);
-  if (attachments.length === 1) {
-    const info = attachments[0];
-    if (!info) throw new Error("Unreachable: attachments.length === 1 but no element");
-    return buildAttachmentMessage(client, base, info, messageGuidStr, 0);
-  }
-  if (attachments.length > 1) {
-    const items = [];
-    for (let i = 0; i < attachments.length; i++) {
-      const info = attachments[i];
-      if (!info) continue;
-      items.push(await buildAttachmentMessage(client, base, info, formatChildId(i, messageGuidStr), i, messageGuidStr));
-    }
-    return {
-      ...base,
-      id: messageGuidStr,
-      content: asProviderGroup(items)
-    };
-  }
-  const text = message.content.text;
-  return {
-    ...base,
-    id: messageGuidStr,
-    content: text ? asText(text) : asCustom(message)
-  };
-};
-const toInboundMessages = async (client, cache, event, phone) => {
-  const base = buildMessageBase(event.message, event.chatGuid, event.occurredAt, phone);
-  const messageGuidStr = event.message.guid;
-  const attachments = messageAttachments(event.message);
-  if (attachments.length === 1) {
-    const info = attachments[0];
-    if (!info) throw new Error("Unreachable: attachments.length === 1 but no element");
-    const msg = await buildAttachmentMessage(client, base, info, messageGuidStr, 0);
-    cacheMessage(cache, msg);
-    return [msg];
-  }
-  if (attachments.length > 1) {
-    const items = [];
-    for (let i = 0; i < attachments.length; i++) {
-      const info = attachments[i];
-      if (!info) continue;
-      items.push(await buildAttachmentMessage(client, base, info, formatChildId(i, messageGuidStr), i, messageGuidStr));
-    }
-    const parent = {
-      ...base,
-      id: messageGuidStr,
-      content: asProviderGroup(items)
-    };
-    cacheMessage(cache, parent);
-    return [parent];
-  }
-  const text = event.message.content.text;
-  const msg = {
-    ...base,
-    id: messageGuidStr,
-    content: text ? asText(text) : asCustom(event.message)
-  };
-  cacheMessage(cache, msg);
-  return [msg];
-};
-export { rebuildFromAppleMessage, toInboundMessages };
-"""
-
-
-def _write_fixture(tmp_path: Path) -> Path:
-    dist = tmp_path / "node_modules" / "@spectrum-ts" / "imessage" / "dist"
+def _write_native_contract_fixture(tmp_path: Path, *, native: bool) -> Path:
+    root = tmp_path / "sdk"
+    package = root / "node_modules" / "@spectrum-ts" / "imessage"
+    dist = package / "dist"
     dist.mkdir(parents=True)
-    chunk = dist / "index.js"
-    chunk.write_text(_tabify(_SPECTRUM_IMESSAGE_FIXTURE), encoding="utf-8")
-    return chunk
+    (package / "package.json").write_text(
+        json.dumps({"name": "@spectrum-ts/imessage", "version": "12.6.0"}),
+        encoding="utf-8",
+    )
+    if native:
+        source = """
+        const toOrderedParts = (text, attachments) => {
+          return attachments;
+        };
+        const buildOrderedPartMessage = async () => undefined;
+        const buildUnwrappedContentMessage = async (client, base, message) => {
+          const attachments = message.content.attachments;
+          const parts = toOrderedParts(message.content.text, attachments);
+          const items = parts;
+          return { content: asProviderGroup(items) };
+        };
+        const toInboundMessages = async (client, cache, event, messageGuidStr) => {
+          const base = {};
+          const msg = await buildContentMessage(client, base, event.message, messageGuidStr, {});
+          return [msg];
+        };
+        """
+    else:
+        source = "const legacyAttachmentOnlyMapper = true;\n"
+    (dist / "index.js").write_text(textwrap.dedent(source), encoding="utf-8")
+    return root
 
 
-def test_spectrum_patch_rewrites_the_imessage_mapper(tmp_path: Path) -> None:
-    """The dependency patch must apply to the 8.x `@spectrum-ts/imessage` chunk
-    and rewrite both inbound mappers to thread text through attachment bubbles."""
-    chunk = _write_fixture(tmp_path)
-
+def test_native_contract_verifier_accepts_the_pinned_mapper_read_only(
+    tmp_path: Path,
+) -> None:
+    root = _write_native_contract_fixture(tmp_path, native=True)
+    chunk = root / "node_modules" / "@spectrum-ts" / "imessage" / "dist" / "index.js"
+    before = chunk.read_bytes()
     result = subprocess.run(
-        ["node", str(_PATCHER), str(tmp_path)],
-        cwd=Path.cwd(),
+        ["node", str(_VERIFIER), str(root)],
         text=True,
         capture_output=True,
         check=False,
     )
     assert result.returncode == 0, result.stderr
+    assert "native mixed-content contract verified" in result.stderr
+    assert chunk.read_bytes() == before
 
-    patched = chunk.read_text(encoding="utf-8")
-    assert "Preserve mixed text + attachment iMessage payloads" in patched
-    # Single-attachment bubbles wrap the text + attachment in a group...
-    assert "content: asProviderGroup([textMsg, msg2])" in patched  # rebuild
-    assert "content: asProviderGroup([textMsg, msg])" in patched  # inbound
-    # ...multi-attachment bubbles keep the group and shift attachment indices.
-    assert "content: asProviderGroup(items)" in patched
-    assert "formatChildId(text2 ? i + 1 : i, messageGuidStr)" in patched
-    # The text is captured in both mappers before the attachment branches run.
-    assert "const text2 = message.content.text;" in patched
-    assert "const text2 = event.message.content.text;" in patched
 
-    # Re-running is a no-op (idempotent self-heal on every sidecar start).
-    again = subprocess.run(
-        ["node", str(_PATCHER), str(tmp_path)],
-        cwd=Path.cwd(),
+def test_native_contract_verifier_rejects_a_legacy_mapper(tmp_path: Path) -> None:
+    root = _write_native_contract_fixture(tmp_path, native=False)
+    result = subprocess.run(
+        ["node", str(_VERIFIER), str(root)],
         text=True,
         capture_output=True,
         check=False,
     )
-    assert again.returncode == 0, again.stderr
-    assert chunk.read_text(encoding="utf-8") == patched
+    assert result.returncode == 1
+    assert "contract changed" in result.stderr
 
 
+def test_sidecar_metadata_pins_verified_spectrum_without_mutating_postinstall() -> None:
+    package = json.loads((_SIDECAR / "package.json").read_text(encoding="utf-8"))
+    assert package["dependencies"]["spectrum-ts"] == "12.6.0"
+    assert (
+        package["scripts"]["postinstall"]
+        == "node verify-spectrum-native-mixed-content.mjs"
+    )
+    assert not (_SIDECAR / "patch-spectrum-mixed-attachments.mjs").exists()

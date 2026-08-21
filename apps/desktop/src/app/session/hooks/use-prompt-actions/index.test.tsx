@@ -75,6 +75,18 @@ async function actRender(ui: React.ReactElement) {
   return result!
 }
 
+function captureSubmitDriftWarning() {
+  const originalConsoleWarn = console.warn
+
+  return vi.spyOn(console, 'warn').mockImplementation((message: unknown, ...args: unknown[]) => {
+    if (message === '[submit-drift-abort]') {
+      return
+    }
+
+    originalConsoleWarn(message, ...args)
+  })
+}
+
 interface HarnessHandle {
   activeSessionIdRef: MutableRefObject<string | null>
   cancelRun: () => Promise<void>
@@ -196,6 +208,7 @@ function Harness({
         act(async () => actions.submitText(...args)) as Promise<boolean>
     })
   }, [
+    actions,
     actions.cancelRun,
     actions.editMessage,
     actions.reloadFromMessage,
@@ -1603,9 +1616,11 @@ describe('usePromptActions desktop slash pickers', () => {
       <Harness onReady={h => (handle = h)} refreshSessions={async () => undefined} requestGateway={requestGateway} />
     )
 
-    const result = handle!.submitText('/handoff telegram')
-    await vi.advanceTimersByTimeAsync(61_000)
-    await result
+    await act(async () => {
+      const result = handle!.submitTextRaw('/handoff telegram')
+      await vi.advanceTimersByTimeAsync(61_000)
+      await result
+    })
 
     expect(calls.some(call => call.method === 'handoff.request')).toBe(true)
     expect(calls).toContainEqual({
@@ -2668,14 +2683,20 @@ describe('usePromptActions eager-upload races', () => {
     await waitFor(() => expect(handle).not.toBeNull())
 
     // Drop a file → the eager effect fires file.attach and blocks on it.
-    $composerAttachments.set([{ id: 'file:doc.pdf', kind: 'file', label: 'doc.pdf', path: '/Users/me/doc.pdf' }])
+    await act(async () => {
+      $composerAttachments.set([{ id: 'file:doc.pdf', kind: 'file', label: 'doc.pdf', path: '/Users/me/doc.pdf' }])
+    })
     await waitFor(() => expect(methods.filter(m => m === 'file.attach').length).toBe(1))
 
     // Submit reads the store, sees the upload in flight, and joins it.
-    const submitting = handle!.submitText('here you go')
-    releaseAttach()
+    let submitted = false
+    await act(async () => {
+      const submitting = handle!.submitText('here you go')
+      releaseAttach()
+      submitted = await submitting
+    })
 
-    expect(await submitting).toBe(true)
+    expect(submitted).toBe(true)
     // Exactly one file.attach (submit reused the eager result), then the send.
     expect(methods.filter(m => m === 'file.attach').length).toBe(1)
     expect(methods).toContain('prompt.submit')
@@ -3371,10 +3392,12 @@ describe('usePromptActions submit session-context isolation (#54527)', () => {
   })
 
   it('aborts submit when the user switches sessions during session.resume (no misroute)', async () => {
+    const driftWarning = captureSubmitDriftWarning()
     // Exact #54527 failure: user submits in Session A while its runtime binding
     // is gone; before resume returns they switch to Session B. Without a pinned
     // context the resumed runtime id belongs to B and A's text lands in the
     // wrong chat — permanently lost from A.
+
     let releaseResume: () => void = () => {}
     const calls: { method: string; params?: Record<string, unknown> }[] = []
 
@@ -3413,16 +3436,24 @@ describe('usePromptActions submit session-context isolation (#54527)', () => {
     )
     await waitFor(() => expect(handle).not.toBeNull())
 
-    const submitting = handle!.submitText('carefully composed prompt for project A')
+    let submitting: Promise<boolean>
+    act(() => {
+      submitting = handle!.submitTextRaw('carefully composed prompt for project A')
+    })
     await waitFor(() => expect(calls.some(c => c.method === 'session.resume')).toBe(true))
-    releaseResume()
+    let submitted = true
+    await act(async () => {
+      releaseResume()
+      submitted = await submitting
+    })
 
-    expect(await submitting).toBe(false)
+    expect(submitted).toBe(false)
     expect(calls.some(c => c.method === 'prompt.submit')).toBe(false)
     expect(calls.find(c => c.method === 'session.resume')?.params).toEqual({
       session_id: STORED_SESSION_A,
       source: 'desktop'
     })
+    expect(driftWarning).toHaveBeenCalledWith('[submit-drift-abort]', expect.any(String), { phase: 'post-resume' })
   })
 
   it('does not false-positive-abort when the session has rotated via compression (lineage root vs tip)', async () => {
@@ -3464,6 +3495,7 @@ describe('usePromptActions submit session-context isolation (#54527)', () => {
   })
 
   it('aborts submit when the composer scope disagrees with the resolved target (#59305)', async () => {
+    const driftWarning = captureSubmitDriftWarning()
     // The composer (ChatBar) and the session-side refs live in separate React
     // subtrees; each can be internally consistent yet still disagree with each
     // other at the instant of send if the two updated on different commits.
@@ -3492,6 +3524,9 @@ describe('usePromptActions submit session-context isolation (#54527)', () => {
 
     expect(ok).toBe(false)
     expect(calls.some(c => c.method === 'prompt.submit')).toBe(false)
+    expect(driftWarning).toHaveBeenCalledWith('[submit-drift-abort]', expect.any(String), {
+      phase: 'post-attachments'
+    })
   })
 
   it('submits normally when the composer scope agrees with the resolved target', async () => {
@@ -3520,6 +3555,7 @@ describe('usePromptActions submit session-context isolation (#54527)', () => {
   })
 
   it('aborts recovery submit when the user switches sessions during timeout resume', async () => {
+    const driftWarning = captureSubmitDriftWarning()
     const calls: { method: string; params?: Record<string, unknown> }[] = []
     let submitAttempts = 0
 
@@ -3562,15 +3598,25 @@ describe('usePromptActions submit session-context isolation (#54527)', () => {
     )
     await waitFor(() => expect(handle).not.toBeNull())
 
-    const submitting = handle!.submitText('message that must not land in session B')
+    let submitting: Promise<boolean>
+    act(() => {
+      submitting = handle!.submitTextRaw('message that must not land in session B')
+    })
     await waitFor(() => expect(calls.some(c => c.method === 'session.resume')).toBe(true))
-    releaseResume()
+    let submitted = true
+    await act(async () => {
+      releaseResume()
+      submitted = await submitting
+    })
 
-    expect(await submitting).toBe(false)
+    expect(submitted).toBe(false)
     expect(submitAttempts).toBe(1)
     expect(calls.filter(c => c.method === 'prompt.submit')).toHaveLength(1)
     expect(calls.find(c => c.method === 'session.resume')?.params).toMatchObject({
       session_id: STORED_SESSION_A
+    })
+    expect(driftWarning).toHaveBeenCalledWith('[submit-drift-abort]', expect.any(String), {
+      phase: 'post-resume-retry'
     })
   })
 
@@ -3803,6 +3849,7 @@ describe('usePromptActions new-chat first-send delivery (#63078)', () => {
   })
 
   it('aborts a new-session submit when sidebar navigation changes the route before its selected ref (#62562)', async () => {
+    const driftWarning = captureSubmitDriftWarning()
     const activeSessionIdRef: MutableRefObject<string | null> = { current: null }
     const selectedStoredSessionIdRef: MutableRefObject<string | null> = { current: null }
     let routeToken = '/::'
@@ -3868,7 +3915,10 @@ describe('usePromptActions new-chat first-send delivery (#63078)', () => {
     )
     await waitFor(() => expect(handle).not.toBeNull())
 
-    const submitting = handle!.submitText('first message', { attachments: [attachment] })
+    let submitting: Promise<boolean>
+    act(() => {
+      submitting = handle!.submitTextRaw('first message', { attachments: [attachment] })
+    })
     await waitFor(() => expect(calls.some(call => call.method === 'file.attach')).toBe(true))
 
     // selectSidebarItem calls navigate() first. The routed effect has not yet
@@ -3876,14 +3926,22 @@ describe('usePromptActions new-chat first-send delivery (#63078)', () => {
     // just-created session when attachment sync settles — the route move to a
     // DIFFERENT chat must abort on its own.
     routeToken = '/sidebar-target::'
-    releaseAttach()
+    let submitted = true
+    await act(async () => {
+      releaseAttach()
+      submitted = await submitting
+    })
 
-    expect(await submitting).toBe(false)
+    expect(submitted).toBe(false)
     expect(selectedStoredSessionIdRef.current).toBe(NEW_STORED_ID)
     expect(calls.some(call => call.method === 'prompt.submit')).toBe(false)
+    expect(driftWarning).toHaveBeenCalledWith('[submit-drift-abort]', expect.any(String), {
+      phase: 'post-attachments'
+    })
   })
 
   it('still aborts when the user genuinely switches chats after create, during attachment sync (#62805)', async () => {
+    const driftWarning = captureSubmitDriftWarning()
     // The post-create re-baseline (adopting the created chat as the pinned
     // target) must not mask a REAL switch later in the pipeline: the user
     // clicks a different session after createBackendSessionForSend lands but
@@ -3955,17 +4013,27 @@ describe('usePromptActions new-chat first-send delivery (#63078)', () => {
     )
     await waitFor(() => expect(handle).not.toBeNull())
 
-    const submitting = handle!.submitText('message before the switch', { attachments: [attachment] })
+    let submitting: Promise<boolean>
+    act(() => {
+      submitting = handle!.submitTextRaw('message before the switch', { attachments: [attachment] })
+    })
     await waitFor(() => expect(calls.some(c => c.method === 'file.attach')).toBe(true))
 
     // Simulate a user switching to a different session after the new session
     // was created and the sync phase started.
     selectedStoredSessionIdRef.current = 'stored-other-session'
     routeToken = '/stored-other-session::'
-    releaseFileAttach()
+    let submitted = true
+    await act(async () => {
+      releaseFileAttach()
+      submitted = await submitting
+    })
 
-    expect(await submitting).toBe(false)
+    expect(submitted).toBe(false)
     expect(calls.some(c => c.method === 'prompt.submit')).toBe(false)
+    expect(driftWarning).toHaveBeenCalledWith('[submit-drift-abort]', expect.any(String), {
+      phase: 'post-attachments'
+    })
   })
 })
 
@@ -4021,7 +4089,10 @@ describe('usePromptActions busy-gateway churn tolerance (#64327)', () => {
     )
     await waitFor(() => expect(handle).not.toBeNull())
 
-    const submitting = handle!.submitText('send from a second chat on a busy gateway')
+    let submitting: Promise<boolean>
+    act(() => {
+      submitting = handle!.submitTextRaw('send from a second chat on a busy gateway')
+    })
     await waitFor(() => expect(calls.some(c => c.method === 'session.resume')).toBe(true))
 
     // Programmatic churn while resume is in flight — NOT user switches:
@@ -4031,9 +4102,13 @@ describe('usePromptActions busy-gateway churn tolerance (#64327)', () => {
     activeSessionIdRef.current = 'rt-some-background-session'
     // ...and an overlay parks state in search/hash (pathname unchanged).
     routeToken = `/${STORED_ID}:?panel=preview:#reply`
-    releaseResume()
+    let submitted = false
+    await act(async () => {
+      releaseResume()
+      submitted = await submitting
+    })
 
-    expect(await submitting).toBe(true)
+    expect(submitted).toBe(true)
     expect(calls.find(c => c.method === 'prompt.submit')?.params).toMatchObject({
       session_id: RESUMED_RUNTIME_ID,
       text: 'send from a second chat on a busy gateway'
@@ -4041,8 +4116,10 @@ describe('usePromptActions busy-gateway churn tolerance (#64327)', () => {
   })
 
   it('still aborts when the user genuinely moves to a different chat mid-submit', async () => {
+    const driftWarning = captureSubmitDriftWarning()
     // The churn tolerance must not weaken the real guard: selection AND route
     // moving to another actual chat is a user switch and must abort.
+
     let releaseResume: () => void = () => {}
     const calls: { method: string; params?: Record<string, unknown> }[] = []
 
@@ -4079,17 +4156,25 @@ describe('usePromptActions busy-gateway churn tolerance (#64327)', () => {
     )
     await waitFor(() => expect(handle).not.toBeNull())
 
-    const submitting = handle!.submitText('must not land in the other chat')
+    let submitting: Promise<boolean>
+    act(() => {
+      submitting = handle!.submitTextRaw('must not land in the other chat')
+    })
     await waitFor(() => expect(calls.some(c => c.method === 'session.resume')).toBe(true))
 
     // A genuine switch: the user clicks another chat, which retargets
     // selection and route synchronously.
     selectedStoredSessionIdRef.current = 'stored-other-chat'
     routeToken = '/stored-other-chat::'
-    releaseResume()
+    let submitted = true
+    await act(async () => {
+      releaseResume()
+      submitted = await submitting
+    })
 
-    expect(await submitting).toBe(false)
+    expect(submitted).toBe(false)
     expect(calls.some(c => c.method === 'prompt.submit')).toBe(false)
+    expect(driftWarning).toHaveBeenCalledWith('[submit-drift-abort]', expect.any(String), { phase: 'post-resume' })
   })
 })
 

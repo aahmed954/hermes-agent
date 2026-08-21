@@ -30,6 +30,8 @@ vi.mock('@/i18n', () => ({
           copyIdFailed: 'Failed to copy ID',
           export: 'Export',
           hideTabBar: 'Hide tab bar',
+          newWindow: 'Open in new window',
+          openInNewTab: 'Open in new tab',
           pin: 'Pin',
           rename: 'Rename',
           renameDesc: 'Leave empty to clear.',

@@ -306,6 +306,45 @@ class TestPluginLoading:
 class TestPluginHooks:
     """Tests for lifecycle hook registration and invocation."""
 
+    def test_regular_hook_exception_remains_fail_open(self):
+        mgr = PluginManager()
+        ctx = PluginContext(PluginManifest(name="observer"), mgr)
+
+        def boom(**kwargs):
+            raise RuntimeError("observer failed")
+
+        ctx.register_hook("pre_tool_call", boom)
+
+        assert mgr.invoke_hook("pre_tool_call", tool_name="patch", args={}) == []
+
+    def test_opt_in_fail_closed_pre_tool_hook_exception_returns_block(self):
+        mgr = PluginManager()
+        ctx = PluginContext(PluginManifest(name="critical-policy"), mgr)
+
+        def boom(**kwargs):
+            raise RuntimeError("policy failed")
+
+        ctx.register_hook("pre_tool_call", boom, fail_closed=True)
+
+        results = mgr.invoke_hook("pre_tool_call", tool_name="patch", args={})
+
+        assert results == [
+            {
+                "action": "block",
+                "message": (
+                    "BLOCKED: fail-closed pre_tool_call hook from plugin "
+                    "'critical-policy' failed"
+                ),
+            }
+        ]
+
+    def test_fail_closed_registration_is_rejected_for_observer_hook(self):
+        mgr = PluginManager()
+        ctx = PluginContext(PluginManifest(name="observer"), mgr)
+
+        with pytest.raises(ValueError, match="only for pre_tool_call"):
+            ctx.register_hook("post_tool_call", lambda **kwargs: None, fail_closed=True)
+
 
 
     def test_pre_gateway_dispatch_collects_action_dicts(self, tmp_path, monkeypatch):

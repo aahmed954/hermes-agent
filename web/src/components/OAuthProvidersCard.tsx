@@ -59,10 +59,11 @@ export function OAuthProvidersCard({ onError, onSuccess }: Props) {
   const { t } = useI18n();
 
   const onErrorRef = useRef(onError);
-  onErrorRef.current = onError;
+  useEffect(() => {
+    onErrorRef.current = onError;
+  }, [onError]);
 
-  const refresh = useCallback(() => {
-    setLoading(true);
+  const loadProviders = useCallback(() => {
     api
       .getOAuthProviders()
       .then((resp) => setProviders(resp.providers))
@@ -70,9 +71,14 @@ export function OAuthProvidersCard({ onError, onSuccess }: Props) {
       .finally(() => setLoading(false));
   }, []);
 
+  const refresh = useCallback(() => {
+    setLoading(true);
+    loadProviders();
+  }, [loadProviders]);
+
   useEffect(() => {
-    refresh();
-  }, [refresh]);
+    loadProviders();
+  }, [loadProviders]);
 
   const handleDisconnect = async (provider: OAuthProvider) => {
     setBusyId(provider.id);

@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "description": "An AI agent with advanced tool-calling capabilities, featuring a flexible toolsets system for organizing and managing tools.",
   "private": true,
+  "packageManager": "npm@11.19.0",
   "workspaces": [
     "apps/*",
     "ui-tui",
@@ -41,9 +42,25 @@
   "overrides": {
     "lodash": "4.18.1",
     "yauzl": "^3.3.1",
-    "protobufjs": "^8.7.1"
+    "tar": "7.5.22",
+    "brace-expansion": "5.0.9",
+    "shell-quote": "1.10.0",
+    "fast-uri": "3.1.4",
+    "postcss": "8.5.25",
+    "ejs": "6.0.1",
+    "minimatch": "10.2.6",
+    "glob": "13.0.6",
+    "rimraf": "6.1.3"
   },
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.22.0"
+  },
+  "allowScripts": {
+    "agent-browser@0.26.0": true,
+    "electron@40.10.2": true,
+    "electron-winstaller@5.4.0": true,
+    "esbuild@0.28.1": true,
+    "node-pty@1.1.0": true,
+    "unicode-animations@1.0.3": true
   }
 }

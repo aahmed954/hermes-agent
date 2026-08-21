@@ -25,7 +25,7 @@
     "ink": "^6.8.0",
     "ink-text-input": "^6.0.0",
     "nanostores": "^1.2.0",
-    "react": "^19.2.4",
+    "react": "^19.2.7",
     "undici": "^6.25.0",
     "unicode-animations": "^1.0.3"
   },
@@ -36,7 +36,7 @@
     "@typescript-eslint/eslint-plugin": "^8",
     "@typescript-eslint/parser": "^8",
     "esbuild": "^0.28.1",
-    "eslint": "^9",
+    "eslint": "^9.39.5",
     "eslint-plugin-perfectionist": "^5",
     "eslint-plugin-react": "^7",
     "eslint-plugin-react-hooks": "^7",

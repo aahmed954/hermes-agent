@@ -210,9 +210,9 @@ describe('useVoiceConversation full-duplex barge-in', () => {
     await waitFor(() => expect(monitorCalls.length).toBeGreaterThan(0))
 
     // Turn finished; playback phase.
-    hook.rerender({ busy: false })
+    act(() => hook.rerender({ busy: false }))
 
-    act(() => {
+    await act(async () => {
       monitorCalls.at(-1)?.onSpeech()
     })
 

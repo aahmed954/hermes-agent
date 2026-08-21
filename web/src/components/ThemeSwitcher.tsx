@@ -28,6 +28,10 @@ export function ThemeSwitcher({ collapsed = false, dropUp = false }: ThemeSwitch
   const { themeName, availableThemes, setTheme, fontId, fontChoices, setFont } = useTheme();
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
+  const [dropdownPosition, setDropdownPosition] = useState<{
+    bottom: number;
+    left: number;
+  }>();
   const wrapperRef = useRef<HTMLDivElement>(null);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const narrowViewport = useBelowBreakpoint(640);
@@ -59,13 +63,24 @@ export function ThemeSwitcher({ collapsed = false, dropUp = false }: ThemeSwitch
   const current = availableThemes.find((th) => th.name === themeName);
   const label = current?.label ?? themeName;
   const sheetTitle = t.theme?.title ?? "Theme";
+  const toggleOpen = () => {
+    if (!open && dropUp && !useMobileSheet) {
+      const rect = wrapperRef.current?.getBoundingClientRect();
+      setDropdownPosition(
+        rect
+          ? { bottom: window.innerHeight - rect.top + 4, left: rect.left }
+          : undefined,
+      );
+    }
+    setOpen((value) => !value);
+  };
 
   return (
     <div ref={wrapperRef} className="relative">
       <Button
         ghost
         size={collapsed ? "icon" : undefined}
-        onClick={() => setOpen((o) => !o)}
+        onClick={toggleOpen}
         className={cn(
           collapsed
             ? "text-text-secondary hover:text-foreground hover:bg-transparent"
@@ -113,7 +128,6 @@ export function ThemeSwitcher({ collapsed = false, dropUp = false }: ThemeSwitch
       )}
 
       {open && !useMobileSheet && (() => {
-        const rect = wrapperRef.current?.getBoundingClientRect();
         const dropdown = (
           <div
             ref={dropdownRef}
@@ -126,9 +140,7 @@ export function ThemeSwitcher({ collapsed = false, dropUp = false }: ThemeSwitch
             )}
             role="listbox"
             style={
-              dropUp && rect
-                ? { bottom: window.innerHeight - rect.top + 4, left: rect.left }
-                : undefined
+              dropUp ? dropdownPosition : undefined
             }
           >
             <div className="border-b border-current/20 px-3 py-2">

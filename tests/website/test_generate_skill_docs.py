@@ -114,3 +114,108 @@ def test_bundled_catalog_explains_missing_local_skills(gen_module):
     result = gen_module.build_catalog_md_bundled([])
     assert "respects local deletions and user edits" in result
     assert "hermes skills reset <name> --restore" in result
+
+
+def _skill_meta(
+    *, source_kind: str, category: str, slug: str, sub: str | None = None
+) -> dict[str, str | None]:
+    return {
+        "source_kind": source_kind,
+        "category": category,
+        "slug": slug,
+        "sub": sub,
+        "rel_path": f"{category}/{slug}",
+    }
+
+
+def test_related_skill_links_are_portable_relative_file_links(gen_module):
+    """Generated cross-links must survive a non-root base URL and localization."""
+    source = _skill_meta(source_kind="bundled", category="research", slug="paper")
+    target = _skill_meta(
+        source_kind="optional",
+        category="software-development",
+        slug="subagent-driven-development",
+    )
+    rendered = gen_module.render_skill_page(
+        source,
+        {"name": "paper", "metadata": {"hermes": {"related_skills": ["worker"]}}},
+        "Body",
+        skill_index={"worker": target},
+    )
+
+    assert (
+        "[`worker`](../../optional/software-development/"
+        "software-development-subagent-driven-development.md)" in rendered
+    )
+    assert "/docs/user-guide/skills/" not in rendered
+
+
+def test_stale_generated_pages_are_removed_without_touching_handwritten_files(
+    gen_module, monkeypatch, tmp_path
+):
+    skills_pages = tmp_path / "user-guide" / "skills"
+    keep = skills_pages / "bundled" / "research" / "research-current.md"
+    stale = skills_pages / "optional" / "research" / "research-removed.md"
+    handwritten = skills_pages / "optional" / "research" / "notes.md"
+    for path in (keep, stale, handwritten):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    marker = gen_module.GENERATED_PAGE_MARKER
+    keep.write_text(f"{marker}\ncurrent\n", encoding="utf-8")
+    stale.write_text(f"{marker}\nstale\n", encoding="utf-8")
+    handwritten.write_text("# Human-authored notes\n", encoding="utf-8")
+    monkeypatch.setattr(gen_module, "SKILLS_PAGES", skills_pages)
+
+    removed = gen_module.remove_stale_generated_pages({keep})
+
+    assert removed == [stale]
+    assert keep.exists()
+    assert not stale.exists()
+    assert handwritten.exists()
+
+
+def test_localized_skill_links_follow_current_source_and_drop_removed_targets(gen_module):
+    worker = _skill_meta(
+        source_kind="optional",
+        category="software-development",
+        slug="subagent-driven-development",
+    )
+    content = (
+        "| 相关 skill | "
+        "[`worker`](/user-guide/skills/bundled/software-development/old-worker), "
+        "[`writing-plans`](/user-guide/skills/bundled/software-development/"
+        "software-development-writing-plans) |\n"
+    )
+
+    refreshed = gen_module.refresh_localized_skill_links(
+        content, {"worker": worker}
+    )
+
+    assert (
+        "[`worker`](/user-guide/skills/optional/software-development/"
+        "software-development-subagent-driven-development)" in refreshed
+    )
+    assert "[`writing-plans`](" not in refreshed
+    assert "`writing-plans`" in refreshed
+
+
+def test_localized_catalog_removes_rows_for_skills_no_longer_shipped(gen_module):
+    worker = _skill_meta(
+        source_kind="optional",
+        category="software-development",
+        slug="subagent-driven-development",
+    )
+    content = (
+        "| 技能 | 描述 | 路径 |\n"
+        "|---|---|---|\n"
+        "| [`worker`](/user-guide/skills/bundled/software-development/old-worker) "
+        "| 当前技能 | `worker` |\n"
+        "| [`removed`](/user-guide/skills/bundled/apple/removed) "
+        "| 已删除技能 | `removed` |\n"
+    )
+
+    refreshed = gen_module.refresh_localized_catalog(content, {"worker": worker})
+
+    assert "old-worker" not in refreshed
+    assert "software-development-subagent-driven-development" in refreshed
+    assert "[`removed`]" not in refreshed
+    assert "已删除技能" not in refreshed

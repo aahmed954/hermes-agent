@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { Dialog, DialogContent, DialogTitle } from './dialog'
@@ -11,7 +11,7 @@ window.HTMLElement.prototype.scrollIntoView = vi.fn()
 window.HTMLElement.prototype.hasPointerCapture = vi.fn()
 window.HTMLElement.prototype.releasePointerCapture = vi.fn()
 
-const flushTimers = () => new Promise(resolve => setTimeout(resolve, 10))
+const flushTimers = () => act(async () => new Promise(resolve => setTimeout(resolve, 10)))
 
 describe('REPRO: dismissing an open Select inside a Dialog', () => {
   it('closes only the select, not the dialog, when the press lands on the overlay', async () => {
@@ -35,11 +35,11 @@ describe('REPRO: dismissing an open Select inside a Dialog', () => {
       </Dialog>
     )
 
-    // DismissableLayer registers its document pointerdown listener in a
+    // DismissableLayer registers its window.document pointerdown listener in a
     // setTimeout(0) — flush it first.
     await flushTimers()
 
-    const overlay = document.querySelector('[data-slot="dialog-overlay"]') as HTMLElement
+    const overlay = window.document.querySelector('[data-slot="dialog-overlay"]') as HTMLElement
     expect(overlay).toBeTruthy()
     expect(screen.getByText('Option A')).toBeTruthy()
 
@@ -76,7 +76,7 @@ describe('REPRO: dismissing an open Select inside a Dialog', () => {
 
     await flushTimers()
 
-    const overlay = document.querySelector('[data-slot="dialog-overlay"]') as HTMLElement
+    const overlay = window.document.querySelector('[data-slot="dialog-overlay"]') as HTMLElement
     fireEvent.pointerDown(overlay, { button: 0 })
     fireEvent.pointerUp(overlay, { button: 0 })
     fireEvent.click(overlay, { button: 0 })

@@ -26,6 +26,9 @@ export function PluginPage({ name }: { name: string }) {
   );
 
   if (Component) {
+    // Plugin components are module-level registrations supplied by the
+    // extension registry, not factories created during this render.
+    // eslint-disable-next-line react-hooks/static-components
     return <Component />;
   }
 

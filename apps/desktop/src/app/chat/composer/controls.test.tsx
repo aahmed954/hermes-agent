@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { ChatBarState } from '@/app/chat/composer/types'
@@ -46,6 +46,16 @@ function renderControls(overrides: Partial<React.ComponentProps<typeof ComposerC
   )
 }
 
+async function renderControlsSettled(overrides: Partial<React.ComponentProps<typeof ComposerControls>> = {}) {
+  let result: ReturnType<typeof renderControls> | undefined
+
+  await act(async () => {
+    result = renderControls(overrides)
+  })
+
+  return result!
+}
+
 async function expectShortcutTooltip(label: string, shortcut: string) {
   fireEvent.pointerMove(screen.getByLabelText(label), { pointerType: 'mouse' })
 
@@ -81,46 +91,46 @@ describe('ComposerControls shortcut tooltips', () => {
 
 describe('wake-word ear visibility', () => {
   afterEach(() => {
-    resetWakeWordState()
+    act(() => resetWakeWordState())
   })
 
-  it('stays mounted during a busy agent turn', () => {
+  it('stays mounted during a busy agent turn', async () => {
     applyWakeStatus({ available: true, enabled: true, listening: true, phrase: 'hey hermes' })
-    renderControls({ busy: true, busyAction: 'stop' })
+    await renderControlsSettled({ busy: true, busyAction: 'stop' })
 
     expect(screen.getByLabelText('Wake word: "hey hermes" — listening')).toBeTruthy()
   })
 
-  it('stays mounted (enabled in config) even when a start was refused', () => {
+  it('stays mounted (enabled in config) even when a start was refused', async () => {
     applyWakeStatus({ available: true, enabled: true, listening: false, phrase: 'hey hermes' })
     // Transient refusal marks available false but enabled keeps it mounted.
     applyWakeStartResult({ hint: 'mic busy', reason: 'unavailable', started: false })
-    renderControls()
+    await renderControlsSettled()
 
     expect(screen.getByLabelText('Wake word: "hey hermes" — off')).toBeTruthy()
   })
 
-  it('stays visible (never hides) even when unavailable and not enabled', () => {
+  it('stays visible (never hides) even when unavailable and not enabled', async () => {
     applyWakeStatus({ available: false, enabled: false, listening: false, phrase: 'hey hermes' })
-    renderControls()
+    await renderControlsSettled()
 
     // The ear ALWAYS shows so the user can click to enable; a failed start
     // surfaces its reason in the tooltip rather than hiding the control.
     expect(screen.getByLabelText('Wake word: "hey hermes" — off')).toBeTruthy()
   })
 
-  it('surfaces the backend refusal reason in the tooltip, still visible', () => {
+  it('surfaces the backend refusal reason in the tooltip, still visible', async () => {
     applyWakeStatus({ available: false, enabled: false, listening: false, phrase: 'hey hermes' })
     applyWakeStartResult({ hint: 'run `hermes tools` (Voice section)', reason: 'unavailable', started: false })
-    renderControls()
+    await renderControlsSettled()
 
     const ear = screen.getByLabelText('Wake word: "hey hermes" — off')
     expect(ear).toBeTruthy()
   })
 
-  it('shows a disabled paused ear inside the voice-conversation pill', () => {
+  it('shows a disabled paused ear inside the voice-conversation pill', async () => {
     applyWakeStatus({ available: true, enabled: true, listening: true, phrase: 'hey hermes' })
-    renderControls({
+    await renderControlsSettled({
       conversation: {
         active: true,
         level: 0,

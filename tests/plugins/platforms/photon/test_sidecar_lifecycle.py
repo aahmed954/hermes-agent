@@ -95,15 +95,15 @@ async def test_start_sidecar_spawns_with_stdin_pipe(
         lambda: hidden_flags,
     )
 
-    class _PatchResult:
+    class _VerifyResult:
         returncode = 0
         stdout = ""
         stderr = ""
 
-    def _fake_run(cmd: List[str], **kwargs: Any) -> _PatchResult:
-        spawned["patch_cmd"] = cmd
-        spawned["patch_kwargs"] = kwargs
-        return _PatchResult()
+    def _fake_run(cmd: List[str], **kwargs: Any) -> _VerifyResult:
+        spawned["verify_cmd"] = cmd
+        spawned["verify_kwargs"] = kwargs
+        return _VerifyResult()
 
     monkeypatch.setattr(photon_adapter.subprocess, "run", _fake_run)
 
@@ -137,22 +137,25 @@ async def test_start_sidecar_spawns_with_stdin_pipe(
     kwargs = spawned["kwargs"]
     assert kwargs["stdin"] is subprocess.PIPE
     assert kwargs["env"]["PHOTON_SIDECAR_WATCH_STDIN"] == "1"
-    assert spawned["patch_kwargs"]["creationflags"] == hidden_flags
+    assert spawned["verify_cmd"][1].endswith(
+        "verify-spectrum-native-mixed-content.mjs"
+    )
+    assert spawned["verify_kwargs"]["creationflags"] == hidden_flags
     assert kwargs["creationflags"] == hidden_flags
 
 
 @pytest.mark.asyncio
-async def test_spectrum_patch_runs_off_the_event_loop(
+async def test_spectrum_verification_runs_off_the_event_loop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The node patch run must not block the shared gateway event loop.
+    """The Node contract verification must not block the gateway event loop.
 
-    ``_start_sidecar`` spawns the Spectrum patch script and *waits* for it
+    ``_start_sidecar`` spawns the Spectrum verifier and *waits* for it
     (``timeout=10``). Run inline it holds the loop for that whole window, so
     every other platform's traffic stalls — and ``_start_sidecar`` runs on
     every reconnect (``connect(is_reconnect=True)``), not just startup, so the
     stall recurs on a live gateway. The dep reinstall a few lines above already
-    hops to a thread for exactly this reason; the patch run must too.
+    hops to a thread for exactly this reason; the verification must too.
     """
     import threading
 
@@ -160,7 +163,7 @@ async def test_spectrum_patch_runs_off_the_event_loop(
     main_thread = threading.current_thread()
     seen: Dict[str, Any] = {}
 
-    # node_modules present + deps fresh, so we reach the patch run.
+    # node_modules present + deps fresh, so we reach the verifier.
     monkeypatch.setattr(photon_adapter.Path, "exists", lambda self: True)
     monkeypatch.setattr(photon_adapter, "_sidecar_deps_stale", lambda: False)
 
@@ -189,7 +192,7 @@ async def test_spectrum_patch_runs_off_the_event_loop(
         def poll(self) -> int:
             # Report "exited" so the readiness health-poll loop bails out
             # immediately instead of spinning for its full 15s deadline —
-            # the assertion below only cares where the patch run executed.
+            # the assertion below only cares where verification executed.
             return 0
 
     monkeypatch.setattr(
@@ -199,13 +202,42 @@ async def test_spectrum_patch_runs_off_the_event_loop(
     try:
         await adapter._start_sidecar()
     except Exception:
-        # Readiness/handshake past the patch run may fail under the fakes —
-        # irrelevant here; we only assert where the patch run executed.
+        # Readiness past verification may fail under the fakes; irrelevant here.
         pass
 
-    assert seen.get("thread") is not None, "patch run never executed"
+    assert seen.get("thread") is not None, "verification never executed"
     assert seen["thread"] is not main_thread, (
-        "Spectrum patch subprocess ran on the event-loop thread; it must be "
+        "Spectrum verifier ran on the event-loop thread; it must be "
         "dispatched via asyncio.to_thread so a 10s node spawn can't freeze "
         "every other platform on the gateway loop"
     )
+
+
+@pytest.mark.asyncio
+async def test_spectrum_verification_failure_blocks_sidecar_spawn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An incompatible installed SDK must fail closed before Node is launched."""
+    adapter = _make_adapter(monkeypatch)
+    monkeypatch.setattr(photon_adapter.Path, "exists", lambda self: True)
+    monkeypatch.setattr(photon_adapter, "_sidecar_deps_stale", lambda: False)
+
+    async def _no_reap() -> None:
+        return None
+
+    monkeypatch.setattr(adapter, "_reap_stale_sidecar", _no_reap)
+
+    class _Failed:
+        returncode = 1
+        stdout = ""
+        stderr = "native contract changed"
+
+    monkeypatch.setattr(photon_adapter.subprocess, "run", lambda *a, **k: _Failed())
+
+    def _must_not_spawn(*a: Any, **k: Any) -> None:
+        raise AssertionError("sidecar spawned after failed SDK verification")
+
+    monkeypatch.setattr(photon_adapter.subprocess, "Popen", _must_not_spawn)
+
+    with pytest.raises(RuntimeError, match="verification failed"):
+        await adapter._start_sidecar()

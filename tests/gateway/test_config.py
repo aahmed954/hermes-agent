@@ -1184,3 +1184,30 @@ class TestApiServerEnvOverride:
         assert config.platforms[Platform.API_SERVER].enabled is False
         # The key is still wired through for the shared listener.
         assert config.platforms[Platform.API_SERVER].extra.get("key") == api_server_key
+
+
+class TestHomeAssistantEnvOverride:
+    def test_env_token_does_not_reenable_explicitly_disabled_homeassistant(self):
+        config = GatewayConfig(
+            platforms={
+                Platform.HOMEASSISTANT: PlatformConfig(
+                    enabled=False,
+                    extra={"_enabled_explicit": True},
+                ),
+            },
+        )
+
+        with patch.dict(
+            os.environ,
+            {
+                "HASS_TOKEN": "test-homeassistant-token",
+                "HASS_URL": "http://homeassistant.invalid:8123",
+            },
+            clear=True,
+        ):
+            _apply_env_overrides(config)
+
+        platform = config.platforms[Platform.HOMEASSISTANT]
+        assert platform.enabled is False
+        assert platform.token == "test-homeassistant-token"
+        assert platform.extra["url"] == "http://homeassistant.invalid:8123"

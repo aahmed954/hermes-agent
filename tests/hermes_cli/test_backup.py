@@ -121,6 +121,28 @@ class TestShouldExclude:
         from hermes_cli.backup import _should_exclude
         assert _should_exclude(Path("backups/pre-update-2026-04-27-063400.zip"))
 
+    def test_excludes_state_snapshots_dir(self):
+        """Full archives must not recursively include quick state snapshots.
+
+        A quick snapshot can contain a multi-gigabyte state.db. Including every
+        retained snapshot in the next full archive makes daily backups grow by
+        another database copy on every run.
+        """
+        from hermes_cli.backup import _should_exclude
+
+        assert _should_exclude(Path("state-snapshots/snap-1/state.db"))
+
+    def test_excludes_live_chrome_debug_profile(self):
+        """The dedicated CDP browser profile is live machine-bound runtime
+        state, not a portable Hermes authority. Chromium keeps internal SQLite
+        databases locked for the lifetime of the browser, so walking this tree
+        can stall a full backup indefinitely and still produce torn non-DB
+        profile files."""
+        from hermes_cli.backup import _should_exclude
+
+        assert _should_exclude(Path("chrome-debug/first_party_sets.db"))
+        assert _should_exclude(Path("chrome-debug/Default/Cookies"))
+
     def test_excludes_sqlite_sidecars(self):
         """SQLite WAL/SHM/journal sidecars must not ship alongside the
         safe-copied .db — pairing a fresh snapshot with stale sidecar state
@@ -139,6 +161,78 @@ class TestShouldExclude:
 # ---------------------------------------------------------------------------
 
 class TestBackup:
+
+    def test_file_vanishing_after_scan_is_reported_without_false_incomplete(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        """A live cron-output retention pass can delete a file after the
+        backup walk but before ZipFile opens it.  The missing source no longer
+        belongs to the point-in-time tree, so report the race separately while
+        preserving the complete archive and strict handling for real I/O
+        failures."""
+        hermes_home = tmp_path / ".hermes"
+        hermes_home.mkdir()
+        _make_hermes_tree(hermes_home)
+        volatile = hermes_home / "cron" / "output" / "job" / "run.md"
+        volatile.parent.mkdir(parents=True)
+        volatile.write_text("finished\n")
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+        import hermes_cli.backup as backup_mod
+
+        real_write = backup_mod.zipfile.ZipFile.write
+        raced = False
+
+        def racing_write(self, filename, arcname=None, *args, **kwargs):
+            nonlocal raced
+            if Path(filename) == volatile and not raced:
+                raced = True
+                volatile.unlink()
+            return real_write(self, filename, arcname, *args, **kwargs)
+
+        monkeypatch.setattr(backup_mod.zipfile.ZipFile, "write", racing_write)
+        out_zip = tmp_path / "backup.zip"
+        backup_mod.run_backup(Namespace(output=str(out_zip)))
+        output = capsys.readouterr().out
+
+        assert raced is True
+        assert "Backup complete:" in output
+        assert "Backup incomplete:" not in output
+        assert "Live-tree changes (1 source file vanished" in output
+        assert "cron/output/job/run.md" in output
+        with zipfile.ZipFile(out_zip) as zf:
+            assert "config.yaml" in zf.namelist()
+            assert "cron/output/job/run.md" not in zf.namelist()
+
+    def test_non_missing_read_error_still_marks_backup_incomplete(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        hermes_home = tmp_path / ".hermes"
+        hermes_home.mkdir()
+        _make_hermes_tree(hermes_home)
+        unreadable = hermes_home / "cron" / "output" / "job" / "run.md"
+        unreadable.parent.mkdir(parents=True)
+        unreadable.write_text("finished\n")
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+        import hermes_cli.backup as backup_mod
+
+        real_write = backup_mod.zipfile.ZipFile.write
+
+        def denied_write(self, filename, arcname=None, *args, **kwargs):
+            if Path(filename) == unreadable:
+                raise PermissionError("denied by regression fixture")
+            return real_write(self, filename, arcname, *args, **kwargs)
+
+        monkeypatch.setattr(backup_mod.zipfile.ZipFile, "write", denied_write)
+        backup_mod.run_backup(Namespace(output=str(tmp_path / "backup.zip")))
+        output = capsys.readouterr().out
+
+        assert "Backup incomplete:" in output
+        assert "Warnings (1 files skipped):" in output
+        assert "denied by regression fixture" in output
 
 
     def test_db_snapshots_staged_beside_output_zip(self, tmp_path, monkeypatch):
@@ -173,6 +267,20 @@ class TestBackup:
         assert staged_dirs, "no SQLite snapshot was staged"
         assert all(d == str(out_dir) for d in staged_dirs), staged_dirs
 
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX file permissions only")
+    def test_backup_archive_is_created_private(self, tmp_path, monkeypatch):
+        hermes_home = tmp_path / ".hermes"
+        hermes_home.mkdir()
+        _make_hermes_tree(hermes_home)
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+        out_zip = tmp_path / "backup.zip"
+        from hermes_cli.backup import run_backup
+
+        run_backup(Namespace(output=str(out_zip)))
+        assert out_zip.stat().st_mode & 0o777 == 0o600
+
     def test_pre_update_db_snapshots_staged_beside_output_zip(self, tmp_path, monkeypatch):
         """The pre-update/pre-migration zip path (_write_full_zip_backup) must
         also stage SQLite snapshots beside its output zip, not in /tmp."""
@@ -198,6 +306,8 @@ class TestBackup:
         result = backup_mod._write_full_zip_backup(out_zip, hermes_home)
 
         assert result is not None
+        if os.name == "posix":
+            assert out_zip.stat().st_mode & 0o777 == 0o600
         assert staged_dirs, "no SQLite snapshot was staged"
         assert all(d == str(out_zip.parent) for d in staged_dirs), staged_dirs
 
@@ -628,6 +738,160 @@ class TestSafeCopyDb:
         conn.close()
         assert rows == [(42,)]
 
+    def test_safe_copy_pins_source_snapshot_before_incremental_backup(
+        self, tmp_path, monkeypatch
+    ):
+        """A read transaction must pin one source snapshot across page batches.
+
+        Without this, every external commit between sqlite3_backup_step calls
+        restarts the copy and a busy multi-process state.db may never finish.
+        """
+        import hermes_cli.backup as backup_mod
+
+        class FakeConnection:
+            def __init__(self, *, source=False):
+                self.source = source
+                self.closed = False
+                self.statements = []
+                self.snapshot_pinned = False
+
+            def execute(self, sql):
+                assert self.source is True
+                self.statements.append(sql)
+                if sql == "BEGIN":
+                    self.snapshot_pinned = True
+                return self
+
+            def fetchone(self):
+                return (1,)
+
+            def backup(self, target, **kwargs):
+                assert self.source is True
+                assert self.snapshot_pinned is True
+                assert self.statements[:2] == ["BEGIN", "PRAGMA schema_version"]
+                kwargs["progress"](sqlite3.SQLITE_DONE, 0, 1)
+
+            def close(self):
+                self.closed = True
+
+        source = FakeConnection(source=True)
+        destination = FakeConnection()
+        connections = iter([source, destination])
+        connect_calls = []
+
+        def fake_connect(*args, **kwargs):
+            connect_calls.append((args, kwargs))
+            return next(connections)
+
+        monkeypatch.setattr(backup_mod.sqlite3, "connect", fake_connect)
+
+        assert backup_mod._safe_copy_db(
+            tmp_path / "live.db", tmp_path / "snapshot.db"
+        ) is True
+        assert connect_calls[0][1]["isolation_level"] is None
+        assert source.closed is True
+        assert destination.closed is True
+
+    def test_successful_sqlite_batches_reset_idle_timeout_when_remaining_rebounds(
+        self, tmp_path, monkeypatch
+    ):
+        """Live writes can make sqlite3_backup's remaining count rise or restart.
+
+        SQLITE_OK still means a batch was copied.  The idle watchdog must reset
+        on those successful callbacks rather than requiring a new all-time-low
+        remaining count; the separate total timeout bounds endless churn.
+        """
+        import hermes_cli.backup as backup_mod
+
+        class FakeConnection:
+            def __init__(self, *, source=False):
+                self.source = source
+                self.closed = False
+
+            def backup(self, target, **kwargs):
+                assert self.source is True
+                progress = kwargs["progress"]
+                progress(sqlite3.SQLITE_OK, 10, 100)
+                progress(sqlite3.SQLITE_OK, 11, 101)
+                progress(sqlite3.SQLITE_DONE, 0, 101)
+
+            def execute(self, _sql):
+                assert self.source is True
+                return self
+
+            def fetchone(self):
+                return (1,)
+
+            def close(self):
+                self.closed = True
+
+        source = FakeConnection(source=True)
+        destination = FakeConnection()
+        connections = iter([source, destination])
+        monkeypatch.setattr(
+            backup_mod.sqlite3,
+            "connect",
+            lambda *_args, **_kwargs: next(connections),
+        )
+        times = iter(
+            [
+                0.0,
+                1.0,
+                backup_mod._SQLITE_BACKUP_IDLE_TIMEOUT_SECONDS + 2.0,
+                backup_mod._SQLITE_BACKUP_IDLE_TIMEOUT_SECONDS + 3.0,
+            ]
+        )
+        monkeypatch.setattr(backup_mod.time, "monotonic", lambda: next(times))
+
+        result = backup_mod._safe_copy_db(
+            tmp_path / "live.db", tmp_path / "snapshot.db"
+        )
+
+        assert result is True
+        assert source.closed is True
+        assert destination.closed is True
+
+    def test_stalled_database_backup_has_bounded_no_progress_timeout(self, tmp_path, monkeypatch):
+        import hermes_cli.backup as backup_mod
+
+        captured = {}
+
+        class FakeConnection:
+            def __init__(self, *, source=False):
+                self.source = source
+                self.closed = False
+
+            def backup(self, target, **kwargs):
+                assert self.source is True
+                captured.update(kwargs)
+                kwargs["progress"](sqlite3.SQLITE_BUSY, 1, 1)
+
+            def execute(self, _sql):
+                assert self.source is True
+                return self
+
+            def fetchone(self):
+                return (1,)
+
+            def close(self):
+                self.closed = True
+
+        source = FakeConnection(source=True)
+        destination = FakeConnection()
+        connections = iter([source, destination])
+        monkeypatch.setattr(backup_mod.sqlite3, "connect", lambda *_args, **_kwargs: next(connections))
+        times = iter([0.0, backup_mod._SQLITE_BACKUP_IDLE_TIMEOUT_SECONDS + 0.1])
+        monkeypatch.setattr(backup_mod.time, "monotonic", lambda: next(times))
+
+        result = backup_mod._safe_copy_db(tmp_path / "live.db", tmp_path / "snapshot.db")
+
+        assert result is False
+        assert captured["pages"] > 0
+        assert callable(captured["progress"])
+        assert 0 < captured["sleep"] <= 1
+        assert source.closed is True
+        assert destination.closed is True
+
 
     def test_is_zeroed_sqlite_file_detects_nul_header(self, tmp_path):
         from hermes_cli.backup import is_zeroed_sqlite_file
@@ -676,6 +940,24 @@ class TestQuickSnapshot:
         conn.close()
         assert len(rows) == 1
         assert rows[0] == ("s1", "hello world")
+
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX file permissions only")
+    def test_snapshot_tree_is_created_private(self, hermes_home):
+        from hermes_cli.backup import create_quick_snapshot
+
+        nested = hermes_home / "platforms" / "pairing"
+        nested.mkdir(parents=True)
+        (nested / "telegram-approved.json").write_text('{"user": "approved"}')
+
+        snap_id = create_quick_snapshot(hermes_home=hermes_home)
+        root = hermes_home / "state-snapshots"
+        snap_dir = root / snap_id
+
+        assert root.stat().st_mode & 0o777 == 0o700
+        assert snap_dir.stat().st_mode & 0o777 == 0o700
+        for path in snap_dir.rglob("*"):
+            expected = 0o700 if path.is_dir() else 0o600
+            assert path.stat().st_mode & 0o777 == expected, path
 
     def test_failed_state_db_copy_is_loud(self, hermes_home, monkeypatch, capsys):
         """#68474: unreadable state.db must not look like a silent success."""

@@ -13,9 +13,11 @@ the whole tree as modified. These tests pin down that coupling.
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -60,6 +62,21 @@ def _managed_repo(tmp_path: Path, files: dict[str, bytes]) -> Path:
         (repo / name).unlink()
     _git(repo, "checkout", "--", ".")
     return repo
+
+
+def _make_index_entries_non_racy(repo: Path, files: dict[str, bytes]) -> None:
+    """Record CRLF stat data older than the index so Git trusts its cache.
+
+    This deterministically models the early portion of a checkout that spans a
+    filesystem timestamp boundary. Those entries are not racily clean, so a
+    later ``-c core.autocrlf=false diff`` can skip content comparison entirely.
+    """
+    past = time.time() - 10
+    for name in files:
+        os.utime(repo / name, (past, past))
+    _git(repo, "update-index", "--refresh")
+    index_mtime = (repo / ".git" / "index").stat().st_mtime
+    assert all((repo / name).stat().st_mtime < index_mtime for name in files)
 
 
 def _dirty(repo: Path) -> set[str]:
@@ -127,6 +144,21 @@ def test_real_edits_survive_even_when_line_endings_also_flipped(tmp_path: Path) 
     assert _autocrlf(repo) == "false"
 
 
+def test_staged_content_survives_index_stat_invalidation(tmp_path: Path) -> None:
+    repo = _managed_repo(tmp_path, {"staged.py": b"VALUE = 1\n"})
+    (repo / "staged.py").write_bytes(b"VALUE = 2\r\n")
+    _git(repo, "add", "--", "staged.py")
+    cached_before = _git(repo, "diff", "--cached", "--", "staged.py").stdout
+    assert "VALUE = 2" in cached_before
+
+    _normalize_managed_eol(GIT_CMD, repo)
+
+    assert _git(repo, "diff", "--cached", "--", "staged.py").stdout == cached_before
+    assert (repo / "staged.py").read_bytes() == b"VALUE = 2\n"
+    assert _dirty(repo) == set()
+    assert _autocrlf(repo) == "false"
+
+
 def test_pin_alone_is_written_when_there_is_no_churn(tmp_path: Path) -> None:
     repo = _managed_repo(tmp_path, {"a.py": b"x = 1\n"})
     (repo / "a.py").write_bytes(b"x = 1\n")
@@ -177,6 +209,19 @@ def test_autocrlf_input_is_left_alone(tmp_path: Path) -> None:
     assert _autocrlf(repo) == "input"
 
 
+def test_non_racy_index_cache_cannot_hide_line_ending_churn(tmp_path: Path) -> None:
+    files = {f"pkg/mod_{i:02d}.py": f"VALUE = {i}\n".encode() for i in range(12)}
+    repo = _managed_repo(tmp_path, files)
+    _make_index_entries_non_racy(repo, files)
+    assert all(b"\r\n" in (repo / name).read_bytes() for name in files)
+
+    _normalize_managed_eol(GIT_CMD, repo)
+
+    assert all(b"\r\n" not in (repo / name).read_bytes() for name in files)
+    assert _dirty(repo) == set()
+    assert _autocrlf(repo) == "false"
+
+
 def test_churn_across_more_files_than_fit_in_one_argv(tmp_path: Path) -> None:
     """The pathspec goes over stdin, so a fully renormalized tree fits.
 
@@ -185,10 +230,10 @@ def test_churn_across_more_files_than_fit_in_one_argv(tmp_path: Path) -> None:
     """
     files = {f"pkg/mod_{i:04d}.py": f"VALUE = {i}\n".encode() for i in range(1200)}
     repo = _managed_repo(tmp_path, files)
-    assert len(_dirty(repo)) == len(files)
 
     _normalize_managed_eol(GIT_CMD, repo)
 
+    assert all(b"\r\n" not in (repo / name).read_bytes() for name in files)
     assert _dirty(repo) == set()
     assert _autocrlf(repo) == "false"
 

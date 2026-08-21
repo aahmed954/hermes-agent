@@ -724,6 +724,66 @@ def test_profile_scoped_agent_build_installs_secret_scope(monkeypatch, tmp_path)
     assert scopes == [{"PROXMOX_TOKEN": "grace-secret"}]
 
 
+def test_closed_session_mid_build_does_not_emit_into_current_stdout(monkeypatch):
+    """A leftover _start_agent_build thread must not emit after its session closed.
+
+    The stdio transport resolves ``server._real_stdout`` lazily, so a stray
+    ``session.info`` from a build that outlived its session lands in whatever
+    stdout a LATER test installed — the canonical-runner flake where
+    ``test_write_json_serializes_concurrent_writes`` saw 9 lines instead of 8.
+    """
+    gate = threading.Event()
+    built = threading.Event()
+
+    def _fake_make_agent(*args, **kwargs):
+        built.set()
+        gate.wait(timeout=5)
+        return type("Agent", (), {"model": "m", "provider": "openrouter"})()
+
+    monkeypatch.setattr(server, "_make_agent", _fake_make_agent)
+    monkeypatch.setattr(
+        "tui_gateway.entry.ensure_mcp_discovery_started", lambda: None
+    )
+    monkeypatch.setattr(server, "_wire_callbacks", lambda _sid: None)
+    monkeypatch.setattr(server, "_SlashWorker", lambda *args: None)
+    monkeypatch.setattr(server, "_attach_worker", lambda *args: None)
+    monkeypatch.setattr(server, "_config_model_target", lambda: ("", ""))
+    monkeypatch.setattr(server, "_schedule_mcp_late_refresh", lambda *args: None)
+    monkeypatch.setattr(server, "_start_notification_poller", lambda *args: None)
+    monkeypatch.setattr(server, "_probe_config_health", lambda _cfg: None)
+    monkeypatch.setattr(server, "_session_info", lambda agent, current: {"model": "m"})
+    monkeypatch.setattr(server, "_load_cfg", lambda: {})
+    monkeypatch.setattr(server, "_notify_session_boundary", lambda *args, **kwargs: None)
+
+    ready = threading.Event()
+    sid = "dangle"
+    session = {"agent_ready": ready, "session_key": "k"}
+    server._sessions[sid] = session
+    server._start_agent_build(sid, session)
+    assert built.wait(timeout=2)
+    # Session closes mid-build, then another consumer installs its own stdout.
+    server._sessions.pop(sid, None)
+
+    class _Cap:
+        encoding = "utf-8"
+
+        def __init__(self):
+            self.parts = []
+
+        def write(self, s):
+            self.parts.append(s)
+
+        def flush(self):
+            pass
+
+    cap = _Cap()
+    monkeypatch.setattr(server, "_real_stdout", cap)
+    gate.set()
+    assert ready.wait(timeout=5)
+    time.sleep(0.05)
+    assert cap.parts == []
+
+
 def test_profile_configured_cwd_reads_target_profile(tmp_path):
     """A profile's own terminal.cwd is read from its config.yaml."""
     project = tmp_path / "proj"

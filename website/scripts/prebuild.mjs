@@ -16,16 +16,18 @@
 // several minutes and burns GitHub API quota — but still gets the same
 // 2000+ external skills the deployed site has.
 //
-// If python3 or its deps (pyyaml) aren't available on the local machine, we
-// fall back to writing an empty skills.json so `npm run build` still
-// succeeds — the Skills Hub page just shows an empty state, and llms.txt
-// generation is skipped. CI always has the deps installed, so production
-// deploys get real data.
+// Python generators declare their dependencies with PEP 723 and have adjacent
+// uv lockfiles. A missing runner, failed generator, or empty required catalog
+// is a build failure; never publish an apparently successful empty site.
 
-import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync, existsSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+
+import {
+  runRequiredGenerator,
+  validateNonEmptyJsonArray,
+} from "./prebuild-lib.mjs";
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const websiteDir = resolve(scriptDir, "..");
@@ -33,36 +35,16 @@ const extractScript = join(scriptDir, "extract-skills.py");
 const llmsScript = join(scriptDir, "generate-llms-txt.py");
 const cronBlueprintsScript = join(scriptDir, "extract-automation-blueprints.py");
 const outputFile = join(websiteDir, "static", "api", "skills.json");
+const cronBlueprintsOutputFile = join(
+  websiteDir,
+  "static",
+  "api",
+  "automation-blueprints-index.json",
+);
 const unifiedIndexFile = join(websiteDir, "static", "api", "skills-index.json");
 const UNIFIED_INDEX_URL =
   "https://hermes-agent.nousresearch.com/docs/api/skills-index.json";
 const UNIFIED_INDEX_MAX_AGE_MS = 24 * 60 * 60 * 1000; // 24h
-
-function writeEmptyFallback(reason) {
-  mkdirSync(dirname(outputFile), { recursive: true });
-  writeFileSync(outputFile, "[]\n");
-  console.warn(
-    `[prebuild] extract-skills.py skipped (${reason}); wrote empty skills.json. ` +
-      `Install python3 + pyyaml locally for a populated Skills Hub page.`,
-  );
-}
-
-function runPython(script, label) {
-  if (!existsSync(script)) {
-    console.warn(`[prebuild] ${label} skipped (script missing)`);
-    return false;
-  }
-  const r = spawnSync("python3", [script], { stdio: "inherit", cwd: websiteDir });
-  if (r.error && r.error.code === "ENOENT") {
-    console.warn(`[prebuild] ${label} skipped (python3 not found)`);
-    return false;
-  }
-  if (r.status !== 0) {
-    console.warn(`[prebuild] ${label} exited with status ${r.status}`);
-    return false;
-  }
-  return true;
-}
 
 async function ensureUnifiedIndex() {
   // If we have a recent copy on disk, trust it.
@@ -123,23 +105,23 @@ async function ensureUnifiedIndex() {
 await ensureUnifiedIndex();
 
 // 1) skills.json — required for the Skills Hub page.
-if (!existsSync(extractScript)) {
-  writeEmptyFallback("extract script missing");
-} else {
-  const r = spawnSync("python3", [extractScript], {
-    stdio: "inherit",
-    cwd: websiteDir,
-  });
-  if (r.error && r.error.code === "ENOENT") {
-    writeEmptyFallback("python3 not found");
-  } else if (r.status !== 0) {
-    writeEmptyFallback(`extract-skills.py exited with status ${r.status}`);
-  }
-}
+runRequiredGenerator(extractScript, "extract-skills.py", { cwd: websiteDir });
+const skillCount = validateNonEmptyJsonArray(outputFile, "skills.json");
+console.log(`[prebuild] validated skills.json (${skillCount} items)`);
 
-// 2) llms.txt + llms-full.txt — agent-friendly docs entrypoints. Non-fatal.
-runPython(llmsScript, "generate-llms-txt.py");
+// 2) llms.txt + llms-full.txt — agent-friendly docs entrypoints.
+runRequiredGenerator(llmsScript, "generate-llms-txt.py", { cwd: websiteDir });
 
-// 3) automation-blueprints-index.json — Automation Blueprints catalog page. Non-fatal; the page
-//    renders an empty state if the generator can't run.
-runPython(cronBlueprintsScript, "extract-automation-blueprints.py");
+// 3) automation-blueprints-index.json — Automation Blueprints catalog page.
+runRequiredGenerator(
+  cronBlueprintsScript,
+  "extract-automation-blueprints.py",
+  { cwd: websiteDir },
+);
+const blueprintCount = validateNonEmptyJsonArray(
+  cronBlueprintsOutputFile,
+  "automation-blueprints-index.json",
+);
+console.log(
+  `[prebuild] validated automation-blueprints-index.json (${blueprintCount} items)`,
+);

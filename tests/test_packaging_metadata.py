@@ -294,6 +294,9 @@ def _lazy_deps_by_feature():
 # each security package -> the lazy features that bundle an SDK pulling it and
 # must therefore carry the same pin as the pyproject extra.
 _REQUIRED_SECURITY_PINS = {
+    "msgpack": {"image.fal"},
+    "pynacl": {"platform.discord"},
+    "tornado": {"platform.telegram"},
     # Every lazy messaging feature whose SDK pulls aiohttp transitively must
     # carry the patched floor directly: discord.py (aiohttp<4), slack-bolt,
     # mautrix/aiohttp-socks (aiohttp<4 / >=3.10), and microsoft-teams-apps —
@@ -306,6 +309,18 @@ _REQUIRED_SECURITY_PINS = {
         "platform.teams",
     },
 }
+
+
+def test_discord_lazy_path_uses_reviewed_eager_vcs_spec():
+    """Lean installs must not fall back to the PyNaCl<1.6 release line."""
+    data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    eager = next(
+        spec
+        for spec in data["project"]["optional-dependencies"]["messaging"]
+        if spec.startswith("discord.py[voice] @ ")
+    )
+    lazy = _lazy_deps_by_feature()["platform.discord"]
+    assert eager in lazy
 
 
 def test_security_pins_present_in_mirrored_lazy_features():

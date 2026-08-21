@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import type { ReactNode } from 'react'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
@@ -456,7 +456,9 @@ describe('BillingSettings', () => {
     })
     expect(screen.getByRole('button', { name: 'Back to billing' }).hasAttribute('disabled')).toBe(true)
 
-    settleSchedule({ data: { ok: true }, ok: true })
+    await act(async () => {
+      settleSchedule({ data: { ok: true }, ok: true })
+    })
   })
 
   it('disables Undo while the resume is in flight', async () => {
@@ -478,7 +480,9 @@ describe('BillingSettings', () => {
 
     await waitFor(() => expect(screen.getByRole('button', { name: 'Undoing…' }).hasAttribute('disabled')).toBe(true))
 
-    settleResume({ data: { ok: true }, ok: true })
+    await act(async () => {
+      settleResume({ data: { ok: true }, ok: true })
+    })
   })
 
   it('moves focus into the confirm panel (role=status) when a downgrade opens', async () => {

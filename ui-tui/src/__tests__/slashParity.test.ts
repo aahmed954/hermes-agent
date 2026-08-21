@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -43,16 +44,33 @@ const MUTATING_COMMANDS = [
 
 const loadCommandRegistryNames = (): CommandRegistryLoad => {
   const here = dirname(fileURLToPath(import.meta.url))
+  const repoRoot = resolve(here, '../../..')
+
+  const venvPython = resolve(
+    repoRoot,
+    'venv',
+    process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python'
+  )
+
+  const dotVenvPython = resolve(
+    repoRoot,
+    '.venv',
+    process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python'
+  )
+
+  const python = process.env.PYTHON?.trim() ||
+    [venvPython, dotVenvPython].find(candidate => existsSync(candidate)) ||
+    'python3'
 
   try {
     const names = JSON.parse(
       execFileSync(
-        process.env.PYTHON ?? 'python3',
+        python,
         [
           '-c',
           'import json; from hermes_cli.commands import COMMAND_REGISTRY; print(json.dumps([c.name for c in COMMAND_REGISTRY]))'
         ],
-        { cwd: resolve(here, '../../..'), encoding: 'utf8' }
+        { cwd: repoRoot, encoding: 'utf8' }
       )
     ) as string[]
 
@@ -67,7 +85,6 @@ const loadCommandRegistryNames = (): CommandRegistryLoad => {
 
 const commandRegistry = loadCommandRegistryNames()
 const registryIt = commandRegistry.error ? it.skip : it
-const skipReason = commandRegistry.error ? commandRegistry.error.split('\n')[0] : ''
 
 const LOCAL_COMMAND_NAMES = new Set(
   SLASH_COMMANDS.flatMap(command => [command.name, ...(command.aliases ?? [])].map(name => name.toLowerCase()))
@@ -88,9 +105,9 @@ const classifyRoute = (name: string): CommandRoute => {
 }
 
 describe('slash parity matrix', () => {
-  if (commandRegistry.error) {
-    it.skip(`Python command registry unavailable: ${skipReason}`, () => {})
-  }
+  it('loads the authoritative Python command registry', () => {
+    expect(commandRegistry.error).toBeUndefined()
+  })
 
   registryIt('classifies each command registry command as local/native/fallback', () => {
     const routes = Object.fromEntries(commandRegistry.names.map(name => [name, classifyRoute(name)]))

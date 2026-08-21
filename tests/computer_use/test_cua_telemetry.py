@@ -50,3 +50,19 @@ class TestChildEnv:
             env = cua_backend.cua_driver_child_env({_VAR: "1"})
             assert env[_VAR] == "0"
 
+    def test_headless_display_config_is_injected_into_child_env(self):
+        config = {
+            "computer_use": {
+                "display": ":99",
+                "xauthority": "/home/example/.Xauthority",
+            }
+        }
+        with patch("hermes_cli.config.load_config", return_value=config), patch.object(
+            cua_backend, "_cua_telemetry_disabled", return_value=True
+        ):
+            env = cua_backend.cua_driver_child_env({"PATH": "/usr/bin"})
+
+        assert env["DISPLAY"] == ":99"
+        assert env["XAUTHORITY"] == "/home/example/.Xauthority"
+        assert env["PATH"] == "/usr/bin"
+

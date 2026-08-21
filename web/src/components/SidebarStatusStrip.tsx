@@ -1,4 +1,4 @@
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 import type { StatusResponse } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
@@ -48,6 +48,8 @@ export function SidebarStatusStrip({ status }: SidebarStatusStripProps) {
   );
 }
 
+// Pure formatting helper exported for unit tests; it is not a React component.
+// eslint-disable-next-line react-refresh/only-export-components
 export function gatewayLine(
   status: StatusResponse,
   t: ReturnType<typeof useI18n>["t"],

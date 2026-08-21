@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { MemoryProviderConfig } from '@/types/hermes'
@@ -110,8 +110,13 @@ afterEach(() => {
 
 async function renderPanel(provider = 'honcho') {
   const { ProviderConfigPanel } = await import('./provider-config-panel')
+  let result: ReturnType<typeof render> | undefined
 
-  return render(<ProviderConfigPanel provider={provider} />)
+  await act(async () => {
+    result = render(<ProviderConfigPanel provider={provider} />)
+  })
+
+  return result!
 }
 
 describe('ProviderConfigPanel', () => {

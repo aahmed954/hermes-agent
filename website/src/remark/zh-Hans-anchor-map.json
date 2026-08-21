@@ -1,0 +1,13 @@
+{
+  "/developer-guide/plugins#distribute-via-pip": "通过-pip-分发",
+  "/developer-guide/plugins#gate-on-environment-variables": "根据环境变量决定是否启用",
+  "/user-guide/windows-native#desktop-installer-alternative": "桌面安装程序备选方案",
+  "/user-guide/windows-native#how-hermes-runs-shell-commands-on-windows": "hermes-在-windows-上如何运行-shell-命令",
+  "/user-guide/features/tts#text-to-speech": "文字转语音tts",
+  "/user-guide/features/browser#wsl2--windows-chrome-prefer-mcp-over-browser-connect": "wsl2--windows-chrome优先使用-mcp-而非-browser-connect",
+  "/user-guide/configuration#display-settings": "显示设置",
+  "/reference/environment-variables#microsoft-graph-teams-meetings": "microsoft-graphteams-会议",
+  "/reference/profile-commands#distribution-commands": "发行版命令",
+  "/user-guide/features/web-dashboard#chat": "chat聊天",
+  "/user-guide/messaging/telegram#large-files-20mb-via-local-bot-api-server": "通过本地-bot-api-服务器处理大文件20mb"
+}

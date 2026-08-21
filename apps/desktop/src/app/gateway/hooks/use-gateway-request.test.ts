@@ -1,4 +1,4 @@
-import { act, renderHook } from '@testing-library/react'
+import { act, cleanup, renderHook } from '@testing-library/react'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import type { HermesGateway } from '@/hermes'
@@ -9,6 +9,7 @@ import { useGatewayRequest } from './use-gateway-request'
 const fakeGateway = { connectionState: 'open' } as unknown as HermesGateway
 
 afterEach(() => {
+  cleanup()
   $gateway.set(null)
 })
 

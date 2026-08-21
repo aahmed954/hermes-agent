@@ -3071,17 +3071,19 @@ def _normalize_managed_eol(git_cmd, repo_root):
     # -c, not config: evaluate the tree as it WOULD look pinned, without
     # persisting anything we might not be able to follow through on.
     probe = git_cmd + ["-c", "core.autocrlf=false"]
+    probe_env = None
+    excluded_probe_paths: set[bytes] = set()
 
     def _dirty(*extra):
         out = subprocess.run(
             probe + ["diff", "-z", "--name-only", *extra],
             cwd=repo_root,
+            env=probe_env,
             capture_output=True,
-            text=True, encoding="utf-8", errors="replace",
         )
         if out.returncode != 0:
             return None
-        return {p for p in out.stdout.split("\0") if p}
+        return {p for p in out.stdout.split(b"\0") if p} - excluded_probe_paths
 
     def _eol_only():
         all_dirty, real_dirty = _dirty(), _dirty("--ignore-cr-at-eol")
@@ -3101,26 +3103,116 @@ def _normalize_managed_eol(git_cmd, repo_root):
         if effective.stdout.strip().lower() != "true":
             return
 
-        eol_only = _eol_only()
-        if eol_only is None:
+        # A checkout records worktree size/timestamps in the index while
+        # autocrlf=true still regards its CRLF files as clean. If that checkout
+        # spans a timestamp boundary, Git trusts the older cached entries and a
+        # later ``-c core.autocrlf=false diff`` can silently skip their content.
+        # Probe through an isolated index copy whose own stage records are
+        # replayed to clear only the copied stat cache. The real index (including
+        # staged content) is never rewritten by this detection step.
+        import tempfile
+
+        index_result = subprocess.run(
+            git_cmd + ["rev-parse", "--git-path", "index"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True, encoding="utf-8", errors="replace",
+        )
+        if index_result.returncode != 0 or not index_result.stdout.strip():
             return
-        if eol_only:
-            # Pathspec over stdin, not argv: a fully renormalized checkout is
-            # thousands of paths, well past the Windows command-line limit.
-            subprocess.run(
-                probe
-                + ["checkout", "--pathspec-from-file=-", "--pathspec-file-nul", "--"],
-                cwd=repo_root,
-                input="\0".join(sorted(eol_only)),
-                capture_output=True,
-                text=True, encoding="utf-8", errors="replace",
-                check=False,
+        index_path = Path(index_result.stdout.strip())
+        if not index_path.is_absolute():
+            index_path = Path(repo_root) / index_path
+        if not index_path.is_file():
+            return
+
+        with tempfile.TemporaryDirectory(prefix="hermes-eol-index-") as tmpdir:
+            temp_index = Path(tmpdir) / "index"
+            shutil.copyfile(index_path, temp_index)
+            from tools.environments.local import build_subprocess_env  # pyright: ignore[reportMissingImports]
+
+            probe_env = build_subprocess_env(
+                scrub_secrets=False,
+                inherit_profile_home=False,
+                extra={"GIT_INDEX_FILE": str(temp_index)},
             )
-            if _eol_only():
-                # Still dirty — persisting the pin here would only surface churn
-                # we failed to clear. Leave the checkout as we found it.
+
+            tagged = subprocess.run(
+                git_cmd + ["ls-files", "-v", "-z"],
+                cwd=repo_root,
+                capture_output=True,
+                env=probe_env,
+            )
+            staged = subprocess.run(
+                git_cmd + ["ls-files", "--stage", "-z"],
+                cwd=repo_root,
+                capture_output=True,
+                env=probe_env,
+            )
+            if tagged.returncode != 0 or staged.returncode != 0:
                 return
-            print(f"→ Normalized line-ending churn ({len(eol_only)} file(s))")
+            tagged_records = [record for record in tagged.stdout.split(b"\0") if record]
+            if any(len(record) < 3 or record[1:2] != b" " for record in tagged_records):
+                return
+            excluded_probe_paths = {
+                record[2:] for record in tagged_records if record[:1] != b"H"
+            }
+
+            replay = subprocess.run(
+                git_cmd + ["update-index", "-z", "--index-info"],
+                cwd=repo_root,
+                input=staged.stdout,
+                capture_output=True,
+                env=probe_env,
+            )
+            if replay.returncode != 0:
+                return
+
+            eol_only = _eol_only()
+            if eol_only is None:
+                return
+            if eol_only:
+                # ``git checkout`` consults the real index stat cache too. Replay
+                # only these entries' unchanged mode/blob/stage records so it
+                # cannot mistake their CRLF worktree copies for up-to-date files.
+                # Special index-flag paths were excluded above, and the staged
+                # tree itself is unchanged by replaying identical records.
+                staged_records = [record for record in staged.stdout.split(b"\0") if record]
+                if any(b"\t" not in record for record in staged_records):
+                    return
+                restore_records = [
+                    record
+                    for record in staged_records
+                    if record.split(b"\t", 1)[1] in eol_only
+                ]
+                if len(restore_records) != len(eol_only):
+                    return
+                invalidate = subprocess.run(
+                    git_cmd + ["update-index", "-z", "--index-info"],
+                    cwd=repo_root,
+                    input=b"\0".join(restore_records) + b"\0",
+                    capture_output=True,
+                )
+                if invalidate.returncode != 0:
+                    return
+
+                # Pathspec over stdin, not argv: a fully renormalized checkout is
+                # thousands of paths, well past the Windows command-line limit.
+                restored = subprocess.run(
+                    probe
+                    + ["checkout", "--pathspec-from-file=-", "--pathspec-file-nul", "--"],
+                    cwd=repo_root,
+                    input=b"\0".join(sorted(eol_only)) + b"\0",
+                    capture_output=True,
+                    check=False,
+                )
+                if restored.returncode != 0:
+                    return
+                if _eol_only():
+                    # Still dirty — persisting the pin here would only surface churn
+                    # we failed to clear. Leave the checkout as we found it.
+                    return
+                print(f"→ Normalized line-ending churn ({len(eol_only)} file(s))")
 
         subprocess.run(
             git_cmd + ["config", "core.autocrlf", "false"],

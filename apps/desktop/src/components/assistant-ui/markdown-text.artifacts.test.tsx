@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from '@testing-library/react'
+import { act, cleanup, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
 import { artifactsForSession, clearArtifactRegistry } from '@/store/artifacts'
@@ -56,7 +56,10 @@ describe('MarkdownTextContent artifacts', () => {
   })
 
   it('keeps a small fence as a plain code block', async () => {
-    const { container } = render(<MarkdownTextContent isRunning={false} text={fenced('js', SMALL_SNIPPET)} />)
+    let container!: HTMLElement
+    await act(async () => {
+      ;({ container } = render(<MarkdownTextContent isRunning={false} text={fenced('js', SMALL_SNIPPET)} />))
+    })
 
     // The code card mounts synchronously; Shiki may split tokens into spans,
     // so assert on the card slots rather than text content.

@@ -21003,8 +21003,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         ``True`` means this caller reached adapter acceptance, ``False`` means
         injection failed and the claim was released for retry, and ``None``
         means either another same-lifecycle caller owns/delivered the producer
-        event or the event has no gateway route. No cross-process exactly-once
-        guarantee is claimed.
+        event or the event has no gateway route. A claimed durable event with no
+        route is terminally dropped so restart recovery cannot replay it forever.
+        No cross-process exactly-once guarantee is claimed.
         """
         identity = self._completion_delivery_identity(evt)
         durable_claim_id = ""
@@ -21081,6 +21082,23 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         accepted = False
         try:
             injection_result = await self._inject_watch_notification(synth_text, evt)
+            if injection_result is None and durable_claim_id:
+                try:
+                    from tools.async_delegation import drop_completion_delivery
+
+                    if drop_completion_delivery(
+                        durable_delegation_id, durable_claim_id,
+                    ):
+                        # The durable row is terminal now. Prevent ``finally``
+                        # from releasing the already-consumed claim back to
+                        # pending if this result has no gateway route.
+                        durable_claim_id = ""
+                except Exception:
+                    logger.debug(
+                        "Could not terminally drop unroutable async completion",
+                        exc_info=True,
+                    )
+                return None
             if injection_result is not True:
                 return injection_result
             accepted = True

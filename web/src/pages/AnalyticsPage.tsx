@@ -478,7 +478,7 @@ export default function AnalyticsPage() {
   }, [days, loading, load, setAfterTitle, setEnd, t.common.refresh, showTokens]);
 
   useEffect(() => {
-    load();
+    queueMicrotask(load);
   }, [load]);
 
   return (

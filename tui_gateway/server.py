@@ -2026,20 +2026,32 @@ def _start_agent_build(sid: str, session: dict) -> None:
                     _sessions[sid]["_notif_stop"] = _start_notification_poller(sid, _sessions[sid])
             _notify_session_boundary("on_session_reset", key, _session_source(current))
 
-            info = _session_info(agent, current)
-            cfg_warn = _probe_config_health(_load_cfg())
-            if cfg_warn:
-                info["config_warning"] = cfg_warn
-                logger.warning(cfg_warn)
-            _emit("session.info", sid, info)
-            # If MCP discovery is still in flight (a server slower than the
-            # bounded wait_for_mcp_discovery join in _make_agent), the agent
-            # was built without those tools. Catch up once they land — see
-            # _schedule_mcp_late_refresh. Cache-safe (pre-first-turn only).
-            _schedule_mcp_late_refresh(sid, agent)
+            # Re-check session currency before the late emits: the session may
+            # have been closed/popped while the build was in flight. The stdio
+            # transport resolves ``_real_stdout`` lazily, so an unconditional
+            # emit here lands in whatever stdout a NEW consumer installed —
+            # the canonical-runner flake where a leftover build thread's
+            # ``session.info`` appeared inside a later test's mocked stdout.
+            with _sessions_lock:
+                still_current = _sessions.get(sid) is current
+            if still_current:
+                info = _session_info(agent, current)
+                cfg_warn = _probe_config_health(_load_cfg())
+                if cfg_warn:
+                    info["config_warning"] = cfg_warn
+                    logger.warning(cfg_warn)
+                _emit("session.info", sid, info)
+                # If MCP discovery is still in flight (a server slower than the
+                # bounded wait_for_mcp_discovery join in _make_agent), the agent
+                # was built without those tools. Catch up once they land — see
+                # _schedule_mcp_late_refresh. Cache-safe (pre-first-turn only).
+                _schedule_mcp_late_refresh(sid, agent)
         except Exception as e:
             current["agent_error"] = str(e)
-            _emit("error", sid, {"message": f"agent init failed: {e}"})
+            with _sessions_lock:
+                still_current = _sessions.get(sid) is current
+            if still_current:
+                _emit("error", sid, {"message": f"agent init failed: {e}"})
         finally:
             if home_token is not None:
                 reset_hermes_home_override(home_token)

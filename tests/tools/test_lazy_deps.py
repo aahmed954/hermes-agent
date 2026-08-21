@@ -24,6 +24,20 @@ import tools.lazy_deps as ld
 
 
 class TestSpecSafety:
+    def test_reviewed_immutable_discord_spec_passes(self):
+        assert ld._spec_is_safe(ld._DISCORD_VOICE_VCS_SPEC)
+
+    @pytest.mark.parametrize(
+        "spec",
+        [
+            ld._DISCORD_VOICE_VCS_SPEC[:-1] + "0",
+            ld._DISCORD_VOICE_VCS_SPEC.replace("Rapptz", "attacker"),
+            ld._DISCORD_VOICE_VCS_SPEC.replace("5d74ed3e", "mainxxxx"),
+        ],
+    )
+    def test_unreviewed_vcs_variants_are_rejected(self, spec):
+        assert not ld._spec_is_safe(spec)
+
     @pytest.mark.parametrize("spec", [
         "mistralai>=2.3.0,<3",
         "elevenlabs>=1.0,<2",
@@ -208,6 +222,43 @@ class TestIsSatisfiedVersionAware:
     def test_extras_block_mismatch_returns_false(self, monkeypatch):
         self._fake_version(monkeypatch, {"mautrix": "0.20.0"})
         assert ld._is_satisfied("mautrix[encryption]==0.21.0") is False
+
+    @pytest.mark.parametrize(
+        ("url", "commit", "expected"),
+        [
+            (
+                "https://github.com/Rapptz/discord.py.git",
+                "5d74ed3e0ce5178cf454825bd5a71f0248738f54",
+                True,
+            ),
+            ("https://github.com/Rapptz/discord.py.git", "0" * 40, False),
+            (
+                "https://github.com/attacker/discord.py.git",
+                "5d74ed3e0ce5178cf454825bd5a71f0248738f54",
+                False,
+            ),
+        ],
+    )
+    def test_reviewed_vcs_requires_matching_pep610_provenance(
+        self, monkeypatch, url, commit, expected
+    ):
+        import importlib.metadata as metadata
+        import json
+
+        self._fake_version(monkeypatch, {"discord.py": "2.8.0a5403"})
+
+        class _Dist:
+            def read_text(self, name):
+                assert name == "direct_url.json"
+                return json.dumps(
+                    {
+                        "url": url,
+                        "vcs_info": {"vcs": "git", "commit_id": commit},
+                    }
+                )
+
+        monkeypatch.setattr(metadata, "distribution", lambda name: _Dist())
+        assert ld._is_satisfied(ld._DISCORD_VOICE_VCS_SPEC) is expected
 
     def test_trace_upload_hub_at_core_locked_version_is_current(self, monkeypatch):
         """#60783 regression: refresh must not churn the shared hub install.

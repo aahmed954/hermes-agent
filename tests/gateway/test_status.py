@@ -285,6 +285,43 @@ class TestGatewayRuntimeStatus:
         assert payload["platforms"]["discord"]["error_code"] is None
         assert payload["platforms"]["discord"]["error_message"] is None
 
+    def test_new_process_identity_discards_stale_runtime_fields(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        stale = {
+            "pid": 111,
+            "start_time": 1000,
+            "kind": "hermes-gateway",
+            "gateway_state": "running",
+            "exit_reason": "stale failure",
+            "active_agents": 9,
+            "served_profiles": ["stale-profile"],
+            "platforms": {
+                "feishu": {"state": "connected", "updated_at": "2026-01-01T00:00:00+00:00"},
+            },
+        }
+        status._write_json_file(tmp_path / "gateway_state.json", stale)
+        monkeypatch.setattr(
+            status,
+            "_build_pid_record",
+            lambda: {
+                "pid": 222,
+                "start_time": 2000,
+                "kind": "hermes-gateway",
+                "argv": ["hermes", "gateway", "run"],
+                "hermes_home": str(tmp_path),
+            },
+        )
+
+        status.write_runtime_status(gateway_state="starting")
+
+        payload = status.read_runtime_status()
+        assert payload is not None
+        assert payload["pid"] == 222
+        assert payload["platforms"] == {}
+        assert payload["active_agents"] == 0
+        assert payload["exit_reason"] is None
+        assert "served_profiles" not in payload
+
 
 class TestGetProcessStartTime:
     """Start-time fingerprint backing the PID-reuse guard (#43846 / #50468).

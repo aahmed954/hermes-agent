@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["pyyaml==6.0.3"]
+# ///
 """Generate the Automation Blueprints catalog JSON for the docs site.
 
 Mirrors ``extract-skills.py``: imports the single-source-of-truth blueprint
@@ -31,13 +35,9 @@ def build_index() -> list:
 
 
 def main() -> int:
-    try:
-        index = build_index()
-    except Exception as e:  # pragma: no cover - import/build failure
-        # Match extract-skills.py's resilience: write an empty array so the
-        # docs build never hard-fails on a generator hiccup.
-        sys.stderr.write(f"extract-automation-blueprints: {e}; writing empty index\n")
-        index = []
+    index = build_index()
+    if not index:
+        raise RuntimeError("automation blueprint catalog is empty")
 
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)
     with open(OUTPUT, "w", encoding="utf-8") as f:

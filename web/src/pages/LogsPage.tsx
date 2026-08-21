@@ -135,7 +135,7 @@ export default function LogsPage() {
   ]);
 
   useEffect(() => {
-    fetchLogs();
+    queueMicrotask(fetchLogs);
   }, [fetchLogs]);
 
   useEffect(() => {

@@ -1004,6 +1004,37 @@ def recover_with_credential_pool(
                 if isinstance(_current_id, str) and _current_id:
                     _credential_id = _current_id
 
+    # A legacy/wrapper credential may hide the pool key and carry no stable
+    # entry id.  With a singleton pool there is then no *provably different*
+    # credential to rotate to: retrying the sole entry can only replay the
+    # same failed account and create an auth loop.  Do not mark the unknown
+    # entry exhausted either; attribution was not established.
+    try:
+        _pool_entries = list(pool.entries())
+    except (AttributeError, TypeError):
+        # Legacy/custom pool implementations predate entries(). Without a
+        # concrete list we cannot prove singleton status, so preserve their
+        # existing recovery behavior.
+        _pool_entries = []
+    _key_matches_pool = bool(
+        _api_key_hint
+        and any(
+            getattr(entry, "runtime_api_key", None) == _api_key_hint
+            for entry in _pool_entries
+        )
+    )
+    if (
+        _credential_id is None
+        and _api_key_hint
+        and not _key_matches_pool
+        and len(_pool_entries) == 1
+    ):
+        _ra().logger.warning(
+            "Credential identity matched no pool entry and the pool has no "
+            "provably different credential; skipping retry"
+        )
+        return False, has_retried_429
+
     def _rotate_failed_credential(rotate_status: int):
         kwargs = {
             "status_code": rotate_status,

@@ -72,7 +72,25 @@ def test_real_binaries_execute_leading_dash_program_payload(
     if needs_tty:
         argv = ["script", "-qec", shlex.join(argv), "/dev/null"]
 
-    subprocess.run(argv, input=input_text, text=True, capture_output=True, env=env, timeout=20)
+    completed = subprocess.run(
+        argv,
+        input=input_text,
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=20,
+    )
+
+    # This is a capability probe for the host implementation, not the unit
+    # contract for Hermes' conservative approval detector.  Some compatible
+    # binaries (for example uutils sort or Ubuntu's minimized man stub) reject
+    # this GNU-style operand grammar instead of executing it.
+    if not marker.exists():
+        detail = (completed.stderr or completed.stdout).strip()
+        pytest.skip(
+            f"{tool} implementation rejects the execution operand "
+            f"(exit {completed.returncode}): {detail[:200]}"
+        )
 
     assert marker.read_text() == "executed"
 

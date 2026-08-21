@@ -1218,7 +1218,7 @@ export default function ModelsPage() {
   }, [days, loading, load, setAfterTitle, setEnd, t.common.refresh]);
 
   useEffect(() => {
-    load();
+    queueMicrotask(load);
   }, [load]);
 
   // Model assignments can change outside this page (config editor, chat

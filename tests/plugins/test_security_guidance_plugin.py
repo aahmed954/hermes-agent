@@ -270,9 +270,13 @@ class TestPluginDiscovery:
         config = {"plugins": {"enabled": ["security-guidance"]}}
         (_isolate_env / "config.yaml").write_text(yaml.safe_dump(config))
 
-        # Wipe any cached plugin state from earlier tests in this worker.
+        # Wipe dynamically imported plugin packages, but keep the core
+        # hermes_cli.plugins module singleton. Deleting that module creates a
+        # second instance while already-collected tests retain functions whose
+        # globals point at the first; later monkeypatches then modify the wrong
+        # module instance. force=True below resets the manager cache safely.
         for k in list(sys.modules):
-            if k.startswith(("hermes_plugins", "hermes_cli.plugins")):
+            if k.startswith("hermes_plugins"):
                 del sys.modules[k]
 
         from hermes_cli.plugins import _ensure_plugins_discovered
