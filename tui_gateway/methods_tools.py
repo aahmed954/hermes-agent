@@ -815,8 +815,21 @@ def _(rid, params: dict) -> dict:
             )
 
         # Otherwise — treat the remaining text as the new goal.
+        # Inline `field: value` lines (verify:/constraints:/boundaries:/
+        # stop when:) parse into a completion contract exactly as they do on
+        # the CLI (cli_commands_mixin.py:2667) and gateway
+        # (slash_commands.py:2759) paths. Without this the desktop path
+        # stored an EMPTY contract even when the pasted goal spelled every
+        # field out, so the judge had no verification surface to test and
+        # ruled `done` off prose alone after a single turn.
+        from hermes_cli.goals import parse_contract
+
+        headline, parsed = parse_contract(arg)
+        goal_text = headline or arg
+        contract = parsed if not parsed.is_empty() else None
+
         try:
-            state = mgr.set(arg)
+            state = mgr.set(goal_text, contract=contract)
         except ValueError as exc:
             return _err(rid, 4004, f"invalid goal: {exc}")
 
