@@ -129,24 +129,46 @@ def _source_files() -> list[Path]:
     return files
 
 
-def _findings() -> list[tuple[str, str, int]]:
-    """Return (relpath, command, lineno) for every bare managed lookup."""
+def _scan() -> tuple[list[tuple[str, str, int]], set[str]]:
+    """Return (findings, scanned_rels).
+
+    ``findings`` is (relpath, command, lineno) for every bare managed lookup.
+    ``scanned_rels`` is every relpath whose source was successfully read and
+    parsed — staleness may only be judged against files that were actually
+    scanned. A transient read failure under heavy parallel load must not make
+    an allow-list entry look stale (observed flaking at 48x parallelism), so
+    reads are retried once and an unreadable file is simply not counted as
+    scanned.
+    """
     found: list[tuple[str, str, int]] = []
+    scanned: set[str] = set()
     for path in _source_files():
-        try:
-            source = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        source = None
+        for _attempt in range(2):
+            try:
+                source = path.read_text(encoding="utf-8")
+                break
+            except (OSError, UnicodeDecodeError):
+                continue
+        if source is None:
             continue
         if "which(" not in source:
+            scanned.add(rel)
             continue
         try:
             tree = ast.parse(source)
         except SyntaxError:
             continue
-        rel = path.relative_to(REPO_ROOT).as_posix()
+        scanned.add(rel)
         for command, lineno in _iter_which_calls(tree):
             found.append((rel, command, lineno))
-    return found
+    return found, scanned
+
+
+def _findings() -> list[tuple[str, str, int]]:
+    """Return (relpath, command, lineno) for every bare managed lookup."""
+    return _scan()[0]
 
 
 def test_no_unreviewed_bare_managed_runtime_lookups():
@@ -174,8 +196,12 @@ def test_no_unreviewed_bare_managed_runtime_lookups():
 
 def test_allowlist_has_no_stale_entries():
     """A fixed call site must be dropped from the allow-list, not left to rot."""
-    live = {(rel, cmd) for rel, cmd, _lineno in _findings()}
-    stale = sorted(set(_ALLOWED) - live)
+    findings, scanned = _scan()
+    live = {(rel, cmd) for rel, cmd, _lineno in findings}
+    # Only judge entries whose file was actually read this run: a transient
+    # read failure (I/O pressure at high test parallelism) is not evidence the
+    # call site was removed.
+    stale = sorted((rel, cmd) for rel, cmd in set(_ALLOWED) - live if rel in scanned)
 
     assert not stale, (
         "Allow-list entries no longer match any source line — the call site was "

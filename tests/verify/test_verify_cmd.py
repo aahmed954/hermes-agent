@@ -2,8 +2,10 @@
 
 import argparse
 import json
+from types import SimpleNamespace
 
-from hermes_cli.verify_cmd import run_verify_command
+from agent.verify import Recipe
+from hermes_cli.verify_cmd import _merge_project_facts_commands, run_verify_command
 
 
 def make_args(path, **overrides):
@@ -95,3 +97,39 @@ def test_human_report(tmp_path, capsys):
 def test_bad_path(tmp_path, capsys):
     code = run_verify_command(make_args(tmp_path / "nope"))
     assert code == 2
+
+
+def test_canonical_runner_suppresses_redundant_bare_pytest(monkeypatch, tmp_path):
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "run_tests.sh").write_text(
+        "#!/bin/sh\npython -m pytest tests/\n", encoding="utf-8"
+    )
+    recipe = Recipe(name="Hermes", test=["scripts/run_tests.sh"])
+    monkeypatch.setattr(
+        "agent.coding_context.detect_project_facts",
+        lambda root: SimpleNamespace(
+            verify_commands=("pytest", "python3 -m pytest tests/", "ruff check .")
+        ),
+    )
+
+    _merge_project_facts_commands(tmp_path, recipe)
+
+    assert recipe.test == ["scripts/run_tests.sh", "ruff check ."]
+
+
+def test_project_facts_wrapper_suppresses_sibling_pytest(monkeypatch, tmp_path):
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "run_tests.sh").write_text(
+        "#!/bin/sh\npython scripts/run_tests_parallel.py\n", encoding="utf-8"
+    )
+    recipe = Recipe(name="Node", test=["npm run check"])
+    monkeypatch.setattr(
+        "agent.coding_context.detect_project_facts",
+        lambda root: SimpleNamespace(
+            verify_commands=("scripts/run_tests.sh", "pytest")
+        ),
+    )
+
+    _merge_project_facts_commands(tmp_path, recipe)
+
+    assert recipe.test == ["npm run check", "scripts/run_tests.sh"]

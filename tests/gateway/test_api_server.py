@@ -2560,6 +2560,51 @@ class TestModelRoutesAgentCreation:
         assert captured["provider"] == "otherprov"
         assert captured["api_key"] == "sk-otherprov"
 
+    def test_persisted_model_reuses_named_custom_provider(self, monkeypatch):
+        """Turn two of a custom-provider session must not resolve literal ``custom``."""
+        captured = {}
+        resolved = []
+
+        class FakeAgent:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+        _patch_create_agent_runtime(monkeypatch, captured, FakeAgent)
+        monkeypatch.setattr(
+            "gateway.run._resolve_runtime_agent_kwargs",
+            lambda: {
+                "provider": "custom",
+                "requested_provider": "cliapi",
+                "api_key": "sk-cliapi",
+                "base_url": "https://cliapi.example/v1",
+                "api_mode": "chat_completions",
+            },
+        )
+
+        def resolve_named(provider):
+            resolved.append(provider)
+            return {
+                "provider": "custom",
+                "requested_provider": provider,
+                "api_key": "sk-cliapi",
+                "base_url": "https://cliapi.example/v1",
+                "api_mode": "chat_completions",
+            }
+
+        monkeypatch.setattr(
+            "gateway.run._resolve_runtime_agent_kwargs_for_provider", resolve_named
+        )
+        adapter = _make_routing_adapter({})
+        monkeypatch.setattr(adapter, "_ensure_session_db", lambda: None)
+        monkeypatch.setattr(adapter, "_session_model_override_for", lambda *_: None)
+
+        adapter._create_agent(session_id="s1", session_model="gpt-5.3-codex-spark")
+
+        assert resolved == ["cliapi"]
+        assert captured["provider"] == "custom"
+        assert captured["requested_provider"] == "cliapi"
+        assert captured["api_key"] == "sk-cliapi"
+
 
     def test_session_model_override_beats_route(self, monkeypatch):
         """A user-issued /model on the session must win over static route config."""

@@ -524,6 +524,13 @@ def _cwd_marker(session_id: str) -> str:
 # should only carry the user's own shell state (PATH, functions, exports they
 # set), not Hermes' per-turn session identity.
 #
+# HERMES_DELEGATED_CHILD_CONTEXT is another per-command lineage marker.  A
+# delegate_task child legitimately receives it in its Popen environment, but a
+# shared terminal snapshot outlives that child.  Persisting the marker makes
+# later parent commands look like children and blocks Kanban mutations and any
+# test that exercises them.  Strip it from the snapshot; real child commands
+# receive it again from their own per-command environment.
+#
 # Kept in sync with gateway.session_context._VAR_MAP: every bridged name starts
 # with one of these prefixes (or is HERMES_UI_SESSION_ID). Used by unit tests
 # as the Python-side contract for the exclusion set; the dump path unsets by
@@ -579,7 +586,7 @@ def _export_dump_excluding_session_vars(
         # would make the FIRST command's value override a later outer
         # harness value arriving via the process env, exactly like the
         # session-var leak this dump already guards against.
-        "AI_AGENT HERMES_AGENT "
+        "AI_AGENT HERMES_AGENT HERMES_DELEGATED_CHILD_CONTEXT "
         f"HERMES_UI_SESSION_ID{extra_unset} 2>/dev/null; "
         "export -p; "
         ") || true; } "

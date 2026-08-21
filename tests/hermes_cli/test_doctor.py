@@ -6,6 +6,7 @@ import types
 import io
 import contextlib
 from argparse import Namespace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -201,13 +202,29 @@ class TestHonchoDoctorConfigDetection:
 
 
 def test_doctor_reports_vercel_backend_diagnostics(monkeypatch, tmp_path):
+    hermes_home = Path(os.environ["HERMES_HOME"])
+    (hermes_home / "config.yaml").write_text(
+        "terminal:\n  backend: vercel_sandbox\n", encoding="utf-8"
+    )
+    (hermes_home / ".env").write_text("MODEL_API_KEY=test\n", encoding="utf-8")
+    monkeypatch.setattr(doctor_mod, "HERMES_HOME", hermes_home)
+    monkeypatch.setattr(doctor_mod, "_DHH", str(hermes_home))
+    monkeypatch.setattr(doctor_mod, "PROJECT_ROOT", tmp_path)
+    import tools.terminal_tool as terminal_tool
+
+    monkeypatch.setattr(terminal_tool, "_terminal_config_bridge_attempted", True)
     monkeypatch.setenv("TERMINAL_ENV", "vercel_sandbox")
     monkeypatch.setenv("TERMINAL_VERCEL_RUNTIME", "python3.13")
     monkeypatch.setenv("TERMINAL_CONTAINER_DISK", "2048")
     monkeypatch.setenv("VERCEL_TOKEN", "super-secret-value")
     monkeypatch.delenv("VERCEL_PROJECT_ID", raising=False)
     monkeypatch.setenv("VERCEL_TEAM_ID", "team")
-    monkeypatch.setattr(doctor_mod.importlib.util, "find_spec", lambda name: object() if name == "vercel" else None)
+    real_find_spec = doctor_mod.importlib.util.find_spec
+    monkeypatch.setattr(
+        doctor_mod.importlib.util,
+        "find_spec",
+        lambda name: object() if name == "vercel" else real_find_spec(name),
+    )
 
     fake_model_tools = types.SimpleNamespace(
         check_tool_availability=lambda *a, **kw: ([], []),

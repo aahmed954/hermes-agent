@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import sys
 from pathlib import Path
 
@@ -107,8 +108,35 @@ def _merge_project_facts_commands(root: Path, recipe) -> None:
     except Exception:
         return
     existing = {c.strip() for c in (*recipe.bootstrap, *recipe.build, *recipe.test) if c}
+    wrapper_declared = any(
+        "scripts/run_tests.sh" in command
+        for command in (*existing, *facts_commands)
+    )
+    wrapper_path = root / "scripts" / "run_tests.sh"
+    try:
+        wrapper_text = wrapper_path.read_text(encoding="utf-8") if wrapper_declared else ""
+    except OSError:
+        wrapper_text = ""
+    has_canonical_test_wrapper = (
+        "pytest" in wrapper_text or "run_tests_parallel.py" in wrapper_text
+    )
     for command in facts_commands:
         command = command.strip()
+        if has_canonical_test_wrapper:
+            try:
+                parts = shlex.split(command)
+            except ValueError:
+                parts = []
+            bare_pytest = bool(parts) and (
+                parts[0] == "pytest"
+                or (
+                    len(parts) >= 3
+                    and parts[0].rsplit("/", 1)[-1].startswith("python")
+                    and parts[1:3] == ["-m", "pytest"]
+                )
+            )
+            if bare_pytest:
+                continue
         if command and command not in existing:
             recipe.test.append(command)
             existing.add(command)

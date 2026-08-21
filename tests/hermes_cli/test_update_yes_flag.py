@@ -47,6 +47,14 @@ def _make_run_side_effect(
     return side_effect
 
 
+def _cmd_update_without_live_gateway(args):
+    """Keep update-prompt tests away from the operator's real gateways."""
+    with patch("hermes_cli.gateway.find_gateway_pids", return_value=[]), patch(
+        "hermes_cli.gateway.supports_systemd_services", return_value=False
+    ), patch("hermes_cli.gateway.find_profile_gateway_processes", return_value=[]):
+        cmd_update(args)
+
+
 class TestUpdateYesConfigMigration:
     """--yes auto-answers the config-migration prompt and skips API-key prompts."""
 
@@ -76,7 +84,7 @@ class TestUpdateYesConfigMigration:
         args = SimpleNamespace(yes=True)
 
         with patch("builtins.input") as mock_input:
-            cmd_update(args)
+            _cmd_update_without_live_gateway(args)
             # Never prompted the user.
             mock_input.assert_not_called()
 
@@ -129,7 +137,7 @@ class TestUpdateYesConfigMigration:
         with patch("builtins.input", return_value="n") as mock_input, patch.object(
             _sys.stdin, "isatty", return_value=True
         ), patch.object(_sys.stdout, "isatty", return_value=True):
-            cmd_update(args)
+            _cmd_update_without_live_gateway(args)
             # The user was actually prompted.
             assert mock_input.called
             prompts = [c.args[0] if c.args else "" for c in mock_input.call_args_list]
@@ -183,7 +191,7 @@ class TestUnicodeDecodeErrorInUpdatePrompts:
         ), patch.object(_sys.stdin, "isatty", return_value=True), patch.object(
             _sys.stdout, "isatty", return_value=True
         ):
-            cmd_update(args)  # must not raise
+            _cmd_update_without_live_gateway(args)  # must not raise
 
         out = capsys.readouterr().out
         assert "hermes config migrate" in out
