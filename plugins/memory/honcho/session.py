@@ -436,10 +436,53 @@ class HonchoSessionManager:
         if not new_messages:
             return True
 
+        # Chunk long content to API/messageMaxChars. sync_turn already chunks,
+        # but other write paths can land oversized blobs here.
+        limit = max(1000, int(getattr(self, "_message_max_chars", 25000) or 25000))
+        # Server default is 25k; allow up to 65k if operator raised MAX_MESSAGE_SIZE.
+        limit = min(limit, 65535)
+
+        def _chunk(content: str) -> list[str]:
+            content = content or ""
+            if len(content) <= limit:
+                return [content] if content.strip() else []
+            prefix = "[continued] "
+            chunks: list[str] = []
+            remaining = content
+            first = True
+            while remaining:
+                effective = limit if first else limit - len(prefix)
+                if len(remaining) <= effective:
+                    chunks.append(remaining if first else prefix + remaining)
+                    break
+                segment = remaining[:effective]
+                cut = segment.rfind("\n\n")
+                if cut < effective * 0.3:
+                    cut = segment.rfind(". ")
+                    if cut >= 0:
+                        cut += 2
+                if cut < effective * 0.3:
+                    cut = segment.rfind(" ")
+                if cut < effective * 0.3:
+                    cut = effective
+                piece = remaining[:cut].rstrip()
+                remaining = remaining[cut:].lstrip()
+                chunks.append(piece if first else prefix + piece)
+                first = False
+            return [c for c in chunks if c.strip()]
+
         honcho_messages = []
         for msg in new_messages:
             peer = user_peer if msg["role"] == "user" else assistant_peer
-            honcho_messages.append(peer.message(msg["content"]))
+            for chunk in _chunk(msg.get("content") or ""):
+                honcho_messages.append(peer.message(chunk))
+
+        if not honcho_messages:
+            for msg in new_messages:
+                msg["_synced"] = True
+            with self._cache_lock:
+                self._cache[session.key] = session
+            return True
 
         try:
             honcho_session.add_messages(honcho_messages)

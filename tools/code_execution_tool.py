@@ -655,6 +655,10 @@ def _rpc_server_loop(
     allowed_tools: frozenset,
     stop_event: threading.Event,
     rpc_token: str,
+    session_id: str = "",
+    turn_id: str = "",
+    api_request_id: str = "",
+    parent_tool_call_id: str = "",
 ):
     """
     Accept one client connection and dispatch tool-call requests until
@@ -746,8 +750,21 @@ def _rpc_server_loop(
                     try:
                         sys.stdout = devnull
                         sys.stderr = devnull
+                        dispatch_kwargs = {"task_id": task_id}
+                        if session_id:
+                            dispatch_kwargs["session_id"] = session_id
+                        if turn_id:
+                            dispatch_kwargs["turn_id"] = turn_id
+                        if api_request_id:
+                            dispatch_kwargs["api_request_id"] = api_request_id
+                        if parent_tool_call_id or session_id or turn_id or api_request_id:
+                            dispatch_kwargs["tool_call_id"] = (
+                                f"{parent_tool_call_id}:nested:{tool_call_counter[0] + 1}"
+                                if parent_tool_call_id
+                                else f"execute_code:nested:{tool_call_counter[0] + 1}"
+                            )
                         result = handle_function_call(
-                            tool_name, tool_args, task_id=task_id
+                            tool_name, tool_args, **dispatch_kwargs
                         )
                     finally:
                         sys.stdout, sys.stderr = _real_stdout, _real_stderr
@@ -932,6 +949,10 @@ def _rpc_poll_loop(
     allowed_tools: frozenset,
     stop_event: threading.Event,
     rpc_token: str,
+    session_id: str = "",
+    turn_id: str = "",
+    api_request_id: str = "",
+    parent_tool_call_id: str = "",
 ):
     """Poll the remote filesystem for tool call requests and dispatch them.
 
@@ -1028,8 +1049,21 @@ def _rpc_poll_loop(
                         try:
                             sys.stdout = devnull
                             sys.stderr = devnull
+                            dispatch_kwargs = {"task_id": task_id}
+                            if session_id:
+                                dispatch_kwargs["session_id"] = session_id
+                            if turn_id:
+                                dispatch_kwargs["turn_id"] = turn_id
+                            if api_request_id:
+                                dispatch_kwargs["api_request_id"] = api_request_id
+                            if parent_tool_call_id or session_id or turn_id or api_request_id:
+                                dispatch_kwargs["tool_call_id"] = (
+                                    f"{parent_tool_call_id}:nested:{tool_call_counter[0] + 1}"
+                                    if parent_tool_call_id
+                                    else f"execute_code:nested:{tool_call_counter[0] + 1}"
+                                )
                             tool_result = handle_function_call(
-                                tool_name, tool_args, task_id=task_id
+                                tool_name, tool_args, **dispatch_kwargs
                             )
                         finally:
                             sys.stdout, sys.stderr = _real_stdout, _real_stderr
@@ -1075,6 +1109,11 @@ def _execute_remote(
     code: str,
     task_id: Optional[str],
     enabled_tools: Optional[List[str]],
+    *,
+    session_id: str = "",
+    turn_id: str = "",
+    api_request_id: str = "",
+    parent_tool_call_id: str = "",
 ) -> str:
     """Run a script on the remote terminal backend via file-based RPC.
 
@@ -1148,6 +1187,7 @@ def _execute_remote(
                 env, f"{sandbox_dir}/rpc", effective_task_id,
                 tool_call_log, tool_call_counter, max_tool_calls,
                 sandbox_tools, stop_event, rpc_token,
+                session_id, turn_id, api_request_id, parent_tool_call_id,
             ),
             daemon=True,
         )
@@ -1267,6 +1307,11 @@ def execute_code(
     code: str,
     task_id: Optional[str] = None,
     enabled_tools: Optional[List[str]] = None,
+    *,
+    session_id: Optional[str] = None,
+    turn_id: Optional[str] = None,
+    api_request_id: Optional[str] = None,
+    parent_tool_call_id: Optional[str] = None,
 ) -> str:
     """
     Run a Python script in a sandboxed child process with RPC access
@@ -1280,6 +1325,11 @@ def execute_code(
         task_id:       Session task ID for tool isolation (terminal env, etc.).
         enabled_tools: Tool names enabled in the current session. The sandbox
                        gets the intersection with SANDBOX_ALLOWED_TOOLS.
+        session_id:    Parent session identity propagated to nested tool hooks.
+        turn_id:       Parent turn identity propagated to nested tool hooks.
+        api_request_id: Parent API request identity for nested observability.
+        parent_tool_call_id: Outer execute_code call identity used to derive
+                       unique nested tool call IDs.
 
     Returns:
         JSON string with execution results.
@@ -1328,7 +1378,15 @@ def execute_code(
         clear_current_thread_interrupt()
 
     if env_type != "local":
-        return _execute_remote(code, task_id, enabled_tools)
+        return _execute_remote(
+            code,
+            task_id,
+            enabled_tools,
+            session_id=session_id or "",
+            turn_id=turn_id or "",
+            api_request_id=api_request_id or "",
+            parent_tool_call_id=parent_tool_call_id or "",
+        )
 
     # --- Local execution path (UDS) --- below this line is unchanged ---
 
@@ -1423,6 +1481,8 @@ def execute_code(
             args=(
                 server_sock, task_id, tool_call_log,
                 tool_call_counter, max_tool_calls, sandbox_tools, stop_event, rpc_token,
+                session_id or "", turn_id or "", api_request_id or "",
+                parent_tool_call_id or "",
             ),
             daemon=True,
         )
@@ -2080,7 +2140,11 @@ registry.register(
     handler=lambda args, **kw: execute_code(
         code=args.get("code", ""),
         task_id=kw.get("task_id"),
-        enabled_tools=kw.get("enabled_tools")),
+        enabled_tools=kw.get("enabled_tools"),
+        session_id=kw.get("session_id"),
+        turn_id=kw.get("turn_id"),
+        api_request_id=kw.get("api_request_id"),
+        parent_tool_call_id=kw.get("tool_call_id")),
     check_fn=check_sandbox_requirements,
     emoji="🐍",
     max_result_size_chars=100_000,

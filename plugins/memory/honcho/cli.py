@@ -1100,18 +1100,18 @@ def _all_profile_host_configs() -> list[tuple[str, str, dict]]:
         return [(_active_profile_name(), _host_key(), {})]
 
     cfg = _read_config()
-    hosts = cfg.get("hosts", {})
     results = []
 
     # Default profile
-    default_block = hosts.get(HOST, {})
-    results.append(("default", HOST, default_block))
+    results.append(("default", HOST, _host_block(cfg, HOST)))
 
     for p in profiles:
         if p.name == "default":
             continue
-        h = f"{HOST}.{p.name}"
-        results.append((p.name, h, hosts.get(h, {})))
+        # Runtime host keys are hermes_<profile> (see profile_host_key).
+        # Legacy dot-form hermes.<profile> is still accepted via _host_block.
+        h = profile_host_key(p.name)
+        results.append((p.name, h, _host_block(cfg, h)))
 
     return results
 

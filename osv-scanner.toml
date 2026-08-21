@@ -1,0 +1,13 @@
+# OSV findings suppressed here are source-level VEX decisions, not claims that
+# the published package version is clean. Each exception must carry direct
+# regression evidence and expire for re-review.
+
+[[IgnoredVulns]]
+id = "GHSA-pmqc-57g8-c22c"
+ignoreUntil = 2026-10-31
+reason = "Current checkout includes the todo-snapshot isolation fix from commit 2ca38e5df43411afe11aedfc34bfd71a2eecd4bb; tests/agent/test_compression_rotation_state.py proves the snapshot cannot absorb user content. Remove when GitHub publishes a patched Hermes release range."
+
+[[IgnoredVulns]]
+id = "GHSA-xq8w-9jvx-gm3v"
+ignoreUntil = 2026-10-31
+reason = "Current checkout authenticates Feishu verification tokens and signatures before consuming quota; tests/gateway/test_feishu.py::TestWebhookSecurity proves unauthenticated requests cannot exhaust authenticated rate limits. Remove when GitHub publishes a patched Hermes release range."

@@ -870,9 +870,17 @@ class ShellFileOperations(FileOperations):
         # Fall through to init-time self.cwd only if the env doesn't track cwd.
         effective_cwd = cwd or getattr(self.env, 'cwd', None) or self.cwd
         result = self.env.execute(command, cwd=effective_cwd, **kwargs)
+        # Normalize returncode: key present with value None must not become
+        # exit_code=None (None != 0 is True and falsely fails successful
+        # writes). Match init_session's ``int(returncode or 0)`` pattern.
+        raw_rc = result.get("returncode", 0)
+        try:
+            exit_code = int(raw_rc or 0)
+        except (TypeError, ValueError):
+            exit_code = 1
         return ExecuteResult(
-            stdout=result.get("output", ""),
-            exit_code=result.get("returncode", 0)
+            stdout=result.get("output", "") or "",
+            exit_code=exit_code,
         )
     
     def _has_command(self, cmd: str) -> bool:
@@ -1584,21 +1592,39 @@ class ShellFileOperations(FileOperations):
         # turd next to the user's file.
         write_result = self._atomic_write(path, content)
 
-        if write_result.exit_code != 0:
-            return WriteResult(error=f"Failed to write file: {write_result.stdout}")
-
-        # Get bytes written — compute from the content we just wrote
-        # (len of the UTF-8 encoding matches wc -c) instead of spawning a
-        # ``wc -c`` subprocess. ``surrogatepass`` matches the sha256
-        # verification below: content that flowed through a surrogateescape
-        # decode (backend output via patch_replace) may carry lone
-        # surrogates a strict encode would reject.  Encode ONCE and share
-        # the bytes with the sha256 block — a second full encode of a
-        # multi-MB file is measurable.
+        # Pre-compute intended bytes/hash so a phantom non-zero shell exit
+        # (observed in long-lived desktop serve sessions: file lands correctly
+        # but exit_code is non-zero/empty) can still be salvaged by verifying
+        # on-disk content before reporting failure.
         content_bytes = content.encode('utf-8', 'surrogatepass')
+        expected_sha = hashlib.sha256(content_bytes).hexdigest()
         bytes_written = len(content_bytes)
 
-        # Post-write content verification (cheap, one shell call): compare
+        if write_result.exit_code != 0:
+            disk_ok = False
+            try:
+                hash_cmd = f"sha256sum {self._escape_shell_arg(path)} 2>/dev/null"
+                hash_result = self._exec(hash_cmd)
+                if hash_result.exit_code == 0 and hash_result.stdout.strip():
+                    disk_sha = hash_result.stdout.strip().split()[0]
+                    disk_ok = disk_sha == expected_sha
+            except Exception:
+                disk_ok = False
+            if not disk_ok:
+                # Last-resort local open for local backends when shell status
+                # is untrustworthy but the path is host-visible.
+                try:
+                    if os.path.isfile(path):
+                        with open(path, "rb") as fh:
+                            disk_ok = hashlib.sha256(fh.read()).hexdigest() == expected_sha
+                except Exception:
+                    disk_ok = False
+            if not disk_ok:
+                return WriteResult(error=f"Failed to write file: {write_result.stdout}")
+            # Fall through — write persisted despite bad exit status.
+
+        # content_bytes / bytes_written already computed above (shared with
+        # phantom-exit salvage). Post-write content verification (cheap, one shell call): compare
         # the on-disk sha256 to the intended content's hash. Production
         # mining shows models re-reading files right after writing them to
         # confirm persistence (154 verify-reads in a 400k-msg window) —
