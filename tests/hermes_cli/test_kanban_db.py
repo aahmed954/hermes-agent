@@ -1591,3 +1591,235 @@ def test_bare_connect_does_not_close_on_context_exit(tmp_path):
     # Still usable after with-block exit (the leak).
     conn.execute("SELECT 1").fetchone()
     conn.close()  # explicit close to avoid leaking THIS test
+
+
+# ---------------------------------------------------------------------------
+# R68-P4A completion-integrity gate (fail-closed artifact manifests)
+# ---------------------------------------------------------------------------
+
+
+def test_completion_integrity_missing_artifact_cannot_yield_done(kanban_home):
+    """Artifact-language body + no artifact => still running, not done."""
+    body = "DELIVERABLE: /data/projects/example/report.md\nWrite the report."
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="write report", body=body)
+        try:
+            kb.complete_task(conn, tid, summary="I wrote the report in my head")
+            raised = False
+        except kb.CompletionIntegrityError as exc:
+            raised = True
+            assert exc.code == "COMPLETE_ARTIFACT_MISSING"
+        assert raised, "must raise CompletionIntegrityError"
+        task = kb.get_task(conn, tid)
+        assert task.status != "done"
+        assert task.status in {"todo", "ready", "running", "blocked"}
+        kinds = [e.kind for e in kb.list_events(conn, tid)]
+        assert "completion_blocked_artifact" in kinds
+        assert "completed" not in kinds
+
+
+def test_completion_integrity_zero_byte_artifact_fails(kanban_home, tmp_path):
+    body = "ARTIFACT required: produce the memo."
+    empty = tmp_path / "empty.md"
+    empty.write_bytes(b"")
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="empty memo", body=body)
+        try:
+            kb.complete_task(
+                conn, tid, summary="attached empty",
+                metadata={"artifacts": [str(empty)]},
+            )
+            raised = False
+        except kb.CompletionIntegrityError as exc:
+            raised = True
+            assert exc.code in {"COMPLETE_ARTIFACT_EMPTY", "COMPLETE_ARTIFACT_MISSING"}
+        assert raised
+        assert kb.get_task(conn, tid).status != "done"
+
+
+def test_completion_integrity_directory_artifact_fails(kanban_home, tmp_path):
+    body = "DELIVERABLE pack under phase-b"
+    d = tmp_path / "adir"
+    d.mkdir()
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="dir art", body=body)
+        try:
+            kb.complete_task(
+                conn, tid, summary="oops dir",
+                metadata={"artifacts": [str(d)]},
+            )
+            raised = False
+        except kb.CompletionIntegrityError as exc:
+            raised = True
+            assert exc.code == "COMPLETE_ARTIFACT_INVALID"
+        assert raised
+        assert kb.get_task(conn, tid).status != "done"
+
+
+def test_completion_integrity_missing_path_fails(kanban_home, tmp_path):
+    body = "report ledger chart"
+    missing = tmp_path / "nope.md"
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="missing", body=body)
+        try:
+            kb.complete_task(
+                conn, tid, summary="missing file",
+                metadata={"artifacts": [str(missing)]},
+            )
+            raised = False
+        except kb.CompletionIntegrityError as exc:
+            raised = True
+            assert exc.code == "COMPLETE_ARTIFACT_MISSING"
+        assert raised
+        assert kb.get_task(conn, tid).status != "done"
+
+
+def test_completion_integrity_canonical_file_pass_stores_manifest(kanban_home, tmp_path):
+    body = "DELIVERABLE: /data/projects/example/seed-name.md"
+    art = tmp_path / "actual-name.md"
+    art.write_text("# ok\nline2\n", encoding="utf-8")
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="good art", body=body)
+        assert kb.complete_task(
+            conn, tid, summary="landed",
+            metadata={"artifacts": [str(art)]},
+        )
+        task = kb.get_task(conn, tid)
+        assert task.status == "done"
+        run = kb.latest_run(conn, tid)
+        assert run is not None
+        manifests = run.metadata.get("artifact_manifests")
+        assert isinstance(manifests, list) and len(manifests) == 1
+        m = manifests[0]
+        assert m["sha256"]
+        assert m["bytes"] == art.stat().st_size
+        assert m["newline_count"] == 2
+        assert m["stored_path"] == str(art.resolve()) or Path(m["stored_path"]).exists()
+        completed = [e for e in kb.list_events(conn, tid) if e.kind == "completed"][-1]
+        assert completed.payload.get("artifact_manifests")
+        # seed basename drift is warning, not hollow
+        assert any("NAME_DRIFT" in w for w in (completed.payload.get("completion_warnings") or []))
+
+
+def test_completion_integrity_scratch_copy_then_manifest(kanban_home):
+    body = "DELIVERABLE report memo"
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="scratch art", body=body)
+        task = kb.get_task(conn, tid)
+        ws = kb.resolve_workspace(task)
+        kb.set_workspace_path(conn, tid, ws)
+        artifact = ws / "out.md"
+        artifact.write_text("hello\n", encoding="utf-8")
+        assert kb.complete_task(
+            conn, tid, summary="ok",
+            metadata={"artifacts": [str(artifact)]},
+        )
+        run = kb.latest_run(conn, tid)
+        manifests = run.metadata["artifact_manifests"]
+        assert len(manifests) >= 1
+        stored = Path(manifests[0]["stored_path"])
+        assert stored.exists()
+        assert stored.read_text(encoding="utf-8") == "hello\n"
+        assert not ws.exists()
+
+
+def test_completion_integrity_attachment_alone_satisfies_required(kanban_home, tmp_path):
+    body = "DELIVERABLE: chart pack"
+    blob = tmp_path / "chart.png"
+    blob.write_bytes(b"PNGDATA")
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="pre-attached", body=body)
+        kb.store_attachment_bytes(
+            conn, tid,
+            filename="chart.png",
+            data=b"PNGDATA",
+            uploaded_by="kanban_attach",
+        )
+        assert kb.complete_task(conn, tid, summary="used prior attach")
+        assert kb.get_task(conn, tid).status == "done"
+        run = kb.latest_run(conn, tid)
+        assert run.metadata["artifact_manifests"]
+        assert run.metadata["artifact_manifests"][0]["sha256"]
+
+
+def test_completion_integrity_explicit_false_requires_result_type(kanban_home):
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="routing only", body="no deliverable language here")
+        try:
+            kb.complete_task(
+                conn, tid, summary="routed",
+                artifact_required=False,
+            )
+            raised = False
+        except kb.CompletionIntegrityError as exc:
+            raised = True
+            assert exc.code == "COMPLETE_RESULT_TYPE_REQUIRED"
+        assert raised
+        assert kb.get_task(conn, tid).status != "done"
+
+        assert kb.complete_task(
+            conn, tid, summary="routed children",
+            artifact_required=False,
+            result_type="routing",
+        )
+        assert kb.get_task(conn, tid).status == "done"
+
+
+def test_completion_integrity_summary_names_file_without_manifest_fails(kanban_home, tmp_path):
+    """Prose path mention alone is not enough when body demands artifact."""
+    body = "DELIVERABLE required under phase-b"
+    # File exists but is NOT passed via artifacts= and not attached.
+    orphan = tmp_path / "orphan.md"
+    orphan.write_text("secret work\n", encoding="utf-8")
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="prose only", body=body)
+        try:
+            kb.complete_task(
+                conn, tid,
+                summary=f"wrote {orphan}",
+            )
+            raised = False
+        except kb.CompletionIntegrityError as exc:
+            raised = True
+            assert exc.code == "COMPLETE_ARTIFACT_MISSING"
+        assert raised
+        assert kb.get_task(conn, tid).status != "done"
+
+
+def test_completion_integrity_unsettled_mtime_fails(kanban_home, tmp_path, monkeypatch):
+    body = "DELIVERABLE report"
+    art = tmp_path / "moving.md"
+    art.write_text("v1\n", encoding="utf-8")
+
+    calls = {"n": 0}
+    real_settle = kb._mtime_settle_ok
+
+    def flaky(path):
+        calls["n"] += 1
+        # First validation attempt fails settle; prove fail-closed.
+        return False
+
+    monkeypatch.setattr(kb, "_mtime_settle_ok", flaky)
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="unsettle", body=body)
+        try:
+            kb.complete_task(
+                conn, tid, summary="x",
+                metadata={"artifacts": [str(art)]},
+            )
+            raised = False
+        except kb.CompletionIntegrityError as exc:
+            raised = True
+            assert exc.code == "COMPLETE_ARTIFACT_UNSETTLED"
+        assert raised
+        assert kb.get_task(conn, tid).status != "done"
+    assert calls["n"] >= 1
+
+
+def test_completion_integrity_legacy_no_body_language_still_completes(kanban_home):
+    """Non-artifact bodies keep working without manifests (suite compat)."""
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="simple lifecycle")
+        assert kb.complete_task(conn, tid, result="ok")
+        assert kb.get_task(conn, tid).status == "done"
+

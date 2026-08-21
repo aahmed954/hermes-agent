@@ -89,6 +89,12 @@ Rules:
     and the system will route to the default_assignee.
   - Each child task body is what a fresh worker will read with no other
     context — be specific about goal, approach, and acceptance criteria.
+  - Because the child sees NOTHING but its own body, carry forward every
+    operative line from the original task body that still applies to that
+    child: standing constraints and prohibitions, due dates (keep the
+    literal YYYY-MM-DD), and any required output/deliverable path. Restate
+    them verbatim in the child body rather than referring back to "the
+    parent task" — the child cannot read it.
 
 When the task is genuinely a single unit of work (no useful decomposition),
 return:
@@ -424,7 +430,7 @@ def decompose_task(
         clean_parents = [p for p in parents if isinstance(p, int) and 0 <= p < len(raw_tasks) and p != idx]
         children.append({
             "title": title.strip()[:200],
-            "body": body.strip(),
+            "body": _inherit_operative_lines(body.strip(), task.body or ""),
             "assignee": chosen,
             "parents": clean_parents,
         })
@@ -454,6 +460,19 @@ def decompose_task(
         task_id, True, f"decomposed into {len(child_ids)} children",
         fanout=True, child_ids=child_ids,
     )
+
+
+def _inherit_operative_lines(child_body: str, parent_body: str) -> str:
+    """Carry the parent's operative lines into a child body.
+
+    Thin delegation to :func:`kanban_db.inherit_operative_lines`, which is
+    the canonical implementation and is also applied at the child INSERT
+    site so children minted directly through ``decompose_triage_task()``
+    are covered too. Kept as a named wrapper so this module's call site and
+    tests read the same as before; do NOT reimplement the logic here, or
+    the two copies will drift.
+    """
+    return kb.inherit_operative_lines(child_body, parent_body)
 
 
 def list_triage_ids(*, tenant: Optional[str] = None) -> list[str]:
