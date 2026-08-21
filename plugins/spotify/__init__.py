@@ -62,5 +62,6 @@ def register(ctx) -> None:
             schema=schema,
             handler=handler,
             check_fn=_check_spotify_available,
+            unavailable_reason="not logged in — run `hermes auth spotify`",
             emoji=emoji,
         )

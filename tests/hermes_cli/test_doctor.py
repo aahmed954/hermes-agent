@@ -1459,44 +1459,7 @@ def test_npm_audit_fix_hint_avoids_crashing_workspace_flag(monkeypatch, tmp_path
     Regression for user reports where doctor flagged the web/ui-tui workspaces
     and the suggested fix command errored out.
     """
-    home = tmp_path / ".hermes"
-    home.mkdir(parents=True, exist_ok=True)
-    project = tmp_path / "project"
-    (project / "node_modules").mkdir(parents=True)
-
-    monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.setattr(doctor_mod, "HERMES_HOME", home)
-    monkeypatch.setattr(doctor_mod, "PROJECT_ROOT", project)
-
-    # Only npm is "installed" — keeps the rest of run_doctor's external checks
-    # quiet without affecting the npm-audit branch under test.
-    monkeypatch.setattr(
-        doctor_mod.shutil, "which", lambda cmd: "/usr/bin/npm" if cmd == "npm" else None
-    )
-
-    def mock_run(cmd, **kwargs):
-        if "audit" in cmd and "--workspace" in cmd:
-            payload = (
-                '{"metadata": {"vulnerabilities": '
-                '{"critical": 0, "high": 2, "moderate": 0}}}'
-            )
-            return SimpleNamespace(returncode=1, stdout=payload, stderr="")
-        if "audit" in cmd:
-            payload = (
-                '{"metadata": {"vulnerabilities": '
-                '{"critical": 0, "high": 0, "moderate": 0}}}'
-            )
-            return SimpleNamespace(returncode=0, stdout=payload, stderr="")
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
-
-    import subprocess
-
-    monkeypatch.setattr(subprocess, "run", mock_run)
-
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        doctor_mod.run_doctor(Namespace(fix=False))
-    out = buf.getvalue()
+    out = _run_doctor_npm_section(monkeypatch, tmp_path, dep_kind="devDependencies")
 
     # The workspace vulnerability is still reported ...
     assert "web workspace" in out
@@ -1513,6 +1476,91 @@ def test_npm_audit_fix_hint_avoids_crashing_workspace_flag(monkeypatch, tmp_path
     assert "build-time tooling" in out
     assert "known npm bug" in out
     assert "lockfile bump" in out
+
+
+def test_npm_audit_runtime_advisory_is_not_called_build_time_tooling(monkeypatch, tmp_path):
+    """The build-time claim must be DERIVED from the audit graph, not assumed.
+
+    Doctor used to print "build-time tooling (not runtime)" for every workspace
+    advisory unconditionally. That was false for `web`, which ships
+    react-router to the browser — doctor was asserting a safety property it had
+    never checked. When the vulnerable package is a runtime `dependencies`
+    entry, the output must say so and name it.
+    """
+    out = _run_doctor_npm_section(monkeypatch, tmp_path, dep_kind="dependencies")
+
+    assert "build-time tooling" not in out
+    assert "ships at runtime" in out
+    assert "vulnerable-pkg" in out
+
+
+def _run_doctor_npm_section(monkeypatch, tmp_path, *, dep_kind):
+    """Run doctor's npm section against a synthetic single-advisory workspace.
+
+    ``dep_kind`` places the advisory's direct dependent in either
+    ``dependencies`` (ships at runtime) or ``devDependencies`` (build only),
+    which is the input the runtime/build classification keys off.
+    """
+    import json
+
+    home = tmp_path / ".hermes"
+    home.mkdir(parents=True, exist_ok=True)
+    project = tmp_path / "project"
+    (project / "node_modules").mkdir(parents=True)
+    for workspace in ("web", "ui-tui"):
+        (project / workspace).mkdir(parents=True, exist_ok=True)
+        (project / workspace / "package.json").write_text(
+            json.dumps({dep_kind: {"vulnerable-pkg": "^1.0.0"}}), encoding="utf-8"
+        )
+
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(doctor_mod, "HERMES_HOME", home)
+    monkeypatch.setattr(doctor_mod, "PROJECT_ROOT", project)
+
+    # Only npm is "installed" — keeps the rest of run_doctor's external checks
+    # quiet without affecting the npm-audit branch under test.
+    monkeypatch.setattr(
+        doctor_mod.shutil, "which", lambda cmd: "/usr/bin/npm" if cmd == "npm" else None
+    )
+
+    vulnerable = json.dumps(
+        {
+            "vulnerabilities": {
+                "vulnerable-pkg": {
+                    "severity": "high",
+                    "isDirect": True,
+                    "via": [
+                        {
+                            "source": 1234567,
+                            "name": "vulnerable-pkg",
+                            "title": "synthetic advisory",
+                            "url": "https://github.com/advisories/GHSA-mh99-v99m-4gvg",
+                            "severity": "high",
+                        }
+                    ],
+                    "effects": [],
+                }
+            },
+            "metadata": {"vulnerabilities": {"critical": 0, "high": 1, "moderate": 0}},
+        }
+    )
+    clean = json.dumps({"vulnerabilities": {}, "metadata": {"vulnerabilities": {}}})
+
+    def mock_run(cmd, **kwargs):
+        if "audit" in cmd and "--workspace" in cmd:
+            return SimpleNamespace(returncode=1, stdout=vulnerable, stderr="")
+        if "audit" in cmd:
+            return SimpleNamespace(returncode=0, stdout=clean, stderr="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    import subprocess
+
+    monkeypatch.setattr(subprocess, "run", mock_run)
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        doctor_mod.run_doctor(Namespace(fix=False))
+    return buf.getvalue()
 
 
 class TestDoctorDeprecatedConfigAndEnv:

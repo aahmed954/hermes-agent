@@ -13,12 +13,16 @@ const config: Config = {
   organizationName: 'NousResearch',
   projectName: 'hermes-agent',
 
-  onBrokenLinks: 'warn',
+  // Broken navigation is a release blocker. Keep all three checks fatal so a
+  // successful production build means the site has no known link defects.
+  onBrokenLinks: 'throw',
+  onBrokenAnchors: 'throw',
+  onDuplicateRoutes: 'throw',
 
   markdown: {
     mermaid: true,
     hooks: {
-      onBrokenMarkdownLinks: 'warn',
+      onBrokenMarkdownLinks: 'throw',
     },
   },
 
@@ -41,7 +45,7 @@ const config: Config = {
     [
       require.resolve('@easyops-cn/docusaurus-search-local'),
       /** @type {import("@easyops-cn/docusaurus-search-local").PluginOptions} */
-      ({
+      {
         hashed: true,
         language: ['en', 'zh'],
         indexBlog: false,
@@ -58,10 +62,7 @@ const config: Config = {
         // Note: ignoreFiles matches `route` (baseUrl stripped, no leading
         // slash). With baseUrl '/docs/', `/docs/user-guide/skills/bundled/x`
         // becomes 'user-guide/skills/bundled/x'.
-        ignoreFiles: [
-          /^user-guide\/skills\/bundled\//,
-          /^user-guide\/skills\/optional\//,
-        ],
+        ignoreFiles: [/^user-guide\/skills\/bundled\//, /^user-guide\/skills\/optional\//],
         // Exact-or-prefix matching only (default is edit distance 1).
         // With fuzzy distance 1, "keet" matched "meetings"/"keep" (one
         // edit away after stemming), and multi-word typo queries against
@@ -70,7 +71,7 @@ const config: Config = {
         // the bar appeared dead. Distance 0 keeps "word or its extension"
         // semantics (keet -> keet*) and removes the pathological scans.
         fuzzyMatchingDistance: 0,
-      }),
+      },
     ],
   ],
 
@@ -102,7 +103,7 @@ const config: Config = {
       'classic',
       {
         docs: {
-          routeBasePath: '/',  // Docs at the root of /docs/
+          routeBasePath: '/', // Docs at the root of /docs/
           sidebarPath: './sidebars.ts',
           editUrl: 'https://github.com/NousResearch/hermes-agent/edit/main/website/',
         },
@@ -176,26 +177,26 @@ const config: Config = {
         {
           title: 'Docs',
           items: [
-            { label: 'Getting Started', to: '/getting-started/quickstart' },
-            { label: 'User Guide', to: '/user-guide/cli' },
-            { label: 'Developer Guide', to: '/developer-guide/architecture' },
-            { label: 'Reference', to: '/reference/cli-commands' },
+            {label: 'Getting Started', to: '/getting-started/quickstart'},
+            {label: 'User Guide', to: '/user-guide/cli'},
+            {label: 'Developer Guide', to: '/developer-guide/architecture'},
+            {label: 'Reference', to: '/reference/cli-commands'},
           ],
         },
         {
           title: 'Community',
           items: [
-            { label: 'Discord', href: 'https://discord.gg/NousResearch' },
-            { label: 'GitHub Issues', href: 'https://github.com/NousResearch/hermes-agent/issues' },
-            { label: 'Skills Hub', href: 'https://agentskills.io' },
+            {label: 'Discord', href: 'https://discord.gg/NousResearch'},
+            {label: 'GitHub Issues', href: 'https://github.com/NousResearch/hermes-agent/issues'},
+            {label: 'Skills Hub', href: 'https://agentskills.io'},
           ],
         },
         {
           title: 'More',
           items: [
-            { label: 'Desktop Download', href: 'https://hermes-agent.nousresearch.com/' },
-            { label: 'GitHub', href: 'https://github.com/NousResearch/hermes-agent' },
-            { label: 'Nous Research', href: 'https://nousresearch.com' },
+            {label: 'Desktop Download', href: 'https://hermes-agent.nousresearch.com/'},
+            {label: 'GitHub', href: 'https://github.com/NousResearch/hermes-agent'},
+            {label: 'Nous Research', href: 'https://nousresearch.com'},
           ],
         },
       ],

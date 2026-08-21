@@ -132,6 +132,7 @@ registry.register(
     handler=_handle_feishu_doc_read,
     check_fn=_check_feishu,
     requires_env=[],
+    unavailable_reason="lark_oapi not installed — pip install lark-oapi",
     is_async=False,
     description="Read Feishu document content",
     emoji="\U0001f4c4",

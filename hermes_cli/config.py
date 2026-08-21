@@ -2834,6 +2834,17 @@ DEFAULT_CONFIG = {
         # <id>`; remove by editing the list directly. See
         # ``hermes_cli/security_advisories.py`` for the catalog.
         "acked_advisories": [],
+        # Acknowledged npm advisories, by GHSA ID (e.g. "GHSA-xxxx-xxxx-xxxx").
+        # Unlike ``acked_advisories`` above — which tracks compromised PyPI
+        # packages from the curated catalog — these are npm audit findings the
+        # user has assessed as not applicable to this deployment (for example a
+        # devDependency-only build-tool advisory, or a vulnerable code path that
+        # is never compiled in). Acked IDs are still printed by `hermes doctor`,
+        # but stop counting as blocking issues. Acks are per-advisory, never
+        # per-workspace, so a NEW advisory in an already-acked workspace still
+        # surfaces. Add via `hermes doctor --ack <GHSA-ID>`; remove by editing
+        # this list directly.
+        "acked_npm_advisories": [],
         # Allow Hermes to lazy-install opt-in backend packages from PyPI
         # the first time the user enables a backend that needs them
         # (e.g. installing ``elevenlabs`` when the user picks ElevenLabs as

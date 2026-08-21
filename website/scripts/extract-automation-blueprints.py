@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import sys
+import tempfile
 from pathlib import Path
 
 # Repo root = two levels up from website/scripts/.
@@ -33,15 +34,36 @@ def build_index() -> list:
 def main() -> int:
     try:
         index = build_index()
-    except Exception as e:  # pragma: no cover - import/build failure
-        # Match extract-skills.py's resilience: write an empty array so the
-        # docs build never hard-fails on a generator hiccup.
-        sys.stderr.write(f"extract-automation-blueprints: {e}; writing empty index\n")
-        index = []
+    except Exception as e:
+        sys.stderr.write(f"extract-automation-blueprints: generation failed: {e}\n")
+        return 1
+
+    if not isinstance(index, list) or not index:
+        sys.stderr.write("extract-automation-blueprints: generated index is empty\n")
+        return 1
 
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)
-    with open(OUTPUT, "w", encoding="utf-8") as f:
-        json.dump(index, f, separators=(",", ":"))
+    temporary_output: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            dir=OUTPUT.parent,
+            prefix=f".{OUTPUT.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            temporary_output = Path(f.name)
+            json.dump(index, f, separators=(",", ":"))
+        temporary_output.replace(OUTPUT)
+        temporary_output = None
+    except Exception as e:
+        sys.stderr.write(f"extract-automation-blueprints: write failed: {e}\n")
+        return 1
+    finally:
+        if temporary_output is not None:
+            temporary_output.unlink(missing_ok=True)
+
     sys.stderr.write(f"extract-automation-blueprints: wrote {len(index)} blueprints -> {OUTPUT}\n")
     return 0
 

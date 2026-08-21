@@ -2684,6 +2684,11 @@ def _build_service_path_dirs(project_root: Path | None = None) -> list[str]:
     return candidates
 
 
+def _dedupe_path_entries(entries: list[str]) -> list[str]:
+    """Return PATH entries in first-seen order without duplicates."""
+    return list(dict.fromkeys(entries))
+
+
 def _stable_service_working_dir() -> str:
     """Return a WorkingDirectory that will not disappear out from under systemd.
 
@@ -2757,6 +2762,14 @@ def generate_systemd_unit(system: bool = False, run_as_user: str | None = None) 
     venv_dir = str(detected_venv) if detected_venv else str(PROJECT_ROOT / "venv")
 
     path_entries = _build_service_path_dirs()
+    common_bin_paths = [
+        "/usr/local/sbin",
+        "/usr/local/bin",
+        "/usr/sbin",
+        "/usr/bin",
+        "/sbin",
+        "/bin",
+    ]
     resolved_node = shutil.which("node")
     if resolved_node:
         # Use the directory where ``node`` is *found on PATH*, NOT the
@@ -2768,17 +2781,8 @@ def generate_systemd_unit(system: bool = False, run_as_user: str | None = None) 
         # so each gateway rewrites its unit + daemon-reload on every boot. Using
         # the symlink's own parent keeps the generated unit profile-agnostic.
         resolved_node_dir = str(Path(resolved_node).parent)
-        if resolved_node_dir not in path_entries:
+        if resolved_node_dir not in path_entries and resolved_node_dir not in common_bin_paths:
             path_entries.append(resolved_node_dir)
-
-    common_bin_paths = [
-        "/usr/local/sbin",
-        "/usr/local/bin",
-        "/usr/sbin",
-        "/usr/bin",
-        "/sbin",
-        "/bin",
-    ]
     # Preserve 30s for post-drain cleanup before systemd escalates, with a
     # 60s minimum for installs that use the default immediate drain. Positive
     # drain values extend the deadline directly instead of inheriting a second
@@ -2806,6 +2810,7 @@ def generate_systemd_unit(system: bool = False, run_as_user: str | None = None) 
         path_entries.extend(_build_user_local_paths(Path(home_dir), path_entries))
         path_entries.extend(_build_wsl_interop_paths(path_entries))
         path_entries.extend(common_bin_paths)
+        path_entries = _dedupe_path_entries(path_entries)
         sane_path = ":".join(path_entries)
         return f"""[Unit]
 Description={SERVICE_DESCRIPTION}
@@ -2849,6 +2854,7 @@ WantedBy=multi-user.target
     path_entries.extend(_build_user_local_paths(Path.home(), path_entries))
     path_entries.extend(_build_wsl_interop_paths(path_entries))
     path_entries.extend(common_bin_paths)
+    path_entries = _dedupe_path_entries(path_entries)
     sane_path = ":".join(path_entries)
     return f"""[Unit]
 Description={SERVICE_DESCRIPTION}

@@ -248,6 +248,56 @@ def ack_advisory(advisory_id: str) -> bool:
         return False
 
 
+def get_acked_npm_ids() -> set[str]:
+    """Return the set of npm (GHSA) advisory IDs the user has dismissed.
+
+    Separate from :func:`get_acked_ids`, which tracks the curated PyPI
+    supply-chain catalog. Returns an empty set if config can't be loaded — an
+    unreadable config should leave advisories firing, never silently mute them.
+    """
+    try:
+        from hermes_cli.config import load_config
+        cfg = load_config()
+    except Exception:
+        logger.debug("Could not load config for npm advisory acks", exc_info=True)
+        return set()
+    sec = cfg.get("security") or {}
+    raw = sec.get("acked_npm_advisories") or []
+    if not isinstance(raw, list):
+        return set()
+    return {str(x).strip() for x in raw if str(x).strip()}
+
+
+def ack_npm_advisory(ghsa_id: str) -> bool:
+    """Persist an ack for npm advisory ``ghsa_id``. Returns True on success.
+
+    Idempotent — acking an already-acked ID is a no-op. Callers are expected to
+    have validated the ID shape via ``hermes_cli.npm_audit.is_ghsa_id``.
+    """
+    ghsa_id = (ghsa_id or "").strip()
+    if not ghsa_id:
+        return False
+    try:
+        from hermes_cli.config import load_config, save_config
+    except Exception:
+        logger.warning("Could not import config module to persist npm ack")
+        return False
+    try:
+        cfg = load_config()
+        sec = cfg.setdefault("security", {})
+        existing = sec.get("acked_npm_advisories") or []
+        if not isinstance(existing, list):
+            existing = []
+        if ghsa_id not in existing:
+            existing.append(ghsa_id)
+            sec["acked_npm_advisories"] = existing
+            save_config(cfg)
+        return True
+    except Exception:
+        logger.exception("Failed to persist npm advisory ack for %s", ghsa_id)
+        return False
+
+
 def filter_unacked(hits: list[AdvisoryHit]) -> list[AdvisoryHit]:
     """Return only hits whose advisories the user has not dismissed."""
     if not hits:

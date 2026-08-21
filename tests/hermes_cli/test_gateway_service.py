@@ -463,6 +463,32 @@ class TestGeneratedSystemdUnits:
 
         assert "/home/test/.nvm/versions/node/v24.14.0/bin" in unit
 
+    def test_system_unit_deduplicates_node_directory_already_in_common_path(self, monkeypatch):
+        """A sudo-only PATH must not make the refreshed unit instantly stale."""
+        monkeypatch.setattr(
+            gateway_cli,
+            "_system_service_identity",
+            lambda run_as_user=None: ("alice", "alice", "/home/alice"),
+        )
+        monkeypatch.setattr(
+            gateway_cli,
+            "_hermes_home_for_target_user",
+            lambda home: "/home/alice/.hermes",
+        )
+        monkeypatch.setattr(gateway_cli, "_build_service_path_dirs", lambda: ["/opt/hermes/venv/bin"])
+        monkeypatch.setattr(
+            gateway_cli.shutil,
+            "which",
+            lambda cmd: "/usr/bin/node" if cmd == "node" else None,
+        )
+
+        unit = gateway_cli.generate_systemd_unit(system=True, run_as_user="alice")
+        path_line = next(line for line in unit.splitlines() if line.startswith('Environment="PATH='))
+        entries = path_line.removeprefix('Environment="PATH=').removesuffix('"').split(":")
+
+        assert entries.count("/usr/bin") == 1
+        assert entries == list(dict.fromkeys(entries))
+
     def test_user_unit_does_not_leak_profile_node_symlink_target(self, tmp_path, monkeypatch):
         # Regression for the multi-profile gateway restart-loop flap (#48700):
         # ~/.local/bin/node is often a symlink into a *specific* profile's node

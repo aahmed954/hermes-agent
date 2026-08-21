@@ -91,11 +91,13 @@ class ToolEntry:
         "name", "toolset", "schema", "handler", "check_fn",
         "requires_env", "is_async", "description", "emoji",
         "max_result_size_chars", "dynamic_schema_overrides",
+        "unavailable_reason",
     )
 
     def __init__(self, name, toolset, schema, handler, check_fn,
                  requires_env, is_async, description, emoji,
-                 max_result_size_chars=None, dynamic_schema_overrides=None):
+                 max_result_size_chars=None, dynamic_schema_overrides=None,
+                 unavailable_reason=""):
         self.name = name
         self.toolset = toolset
         self.schema = schema
@@ -114,6 +116,12 @@ class ToolEntry:
         # on every get_definitions() call; results are merged shallow on top
         # of the base schema before the {"type": "function", ...} wrap.
         self.dynamic_schema_overrides = dynamic_schema_overrides
+        # Optional human-readable explanation of why a check_fn-gated toolset
+        # is unavailable, shown by `hermes doctor`. Without it, doctor can only
+        # report "(system dependency not met)" for anything gated on a check_fn
+        # rather than requires_env — which misdescribes causes like "not logged
+        # in" (spotify) or "no CDP endpoint configured" (browser-cdp).
+        self.unavailable_reason = unavailable_reason or ""
 
 
 # ---------------------------------------------------------------------------
@@ -375,6 +383,7 @@ class ToolRegistry:
         emoji: str = "",
         max_result_size_chars: int | float | None = None,
         dynamic_schema_overrides: Callable = None,
+        unavailable_reason: str = "",
         override: bool = False,
     ):
         """Register a tool.  Called at module-import time by each tool file.
@@ -445,6 +454,7 @@ class ToolRegistry:
                 emoji=emoji,
                 max_result_size_chars=max_result_size_chars,
                 dynamic_schema_overrides=dynamic_schema_overrides,
+                unavailable_reason=unavailable_reason,
             )
             # Availability is now derived per-tool (_toolset_has_exposable_tools),
             # so this map no longer gates a toolset. It is still consumed by
@@ -753,9 +763,18 @@ class ToolRegistry:
             if self._toolset_has_exposable_tools(ts, entries):
                 available.append(ts)
             else:
+                # requires_env/unavailable_reason are declared per-tool but
+                # describe the toolset, so take the first non-empty one rather
+                # than only consulting ts_entries[0] — a toolset whose first
+                # registered tool omits them would otherwise report nothing.
                 unavailable.append({
                     "name": ts,
-                    "env_vars": ts_entries[0].requires_env if ts_entries else [],
+                    "env_vars": next(
+                        (e.requires_env for e in ts_entries if e.requires_env), []
+                    ),
+                    "reason": next(
+                        (e.unavailable_reason for e in ts_entries if e.unavailable_reason), ""
+                    ),
                     "tools": [entry.name for entry in ts_entries],
                 })
         return available, unavailable

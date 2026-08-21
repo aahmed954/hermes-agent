@@ -127,10 +127,27 @@ def _is_kanban_worker_env_gate(item: dict) -> bool:
     return bool(tools) and all(str(tool).startswith("kanban_") for tool in tools)
 
 
+def _is_yuanbao_session_env_gate(item: dict) -> bool:
+    """Return True when yuanbao is unavailable only because this isn't a yuanbao session.
+
+    ``_check_yuanbao`` gates on ``HERMES_SESSION_PLATFORM == "yuanbao"`` (or a
+    live adapter), so it can never be satisfied in a plain CLI doctor run.
+    That's a runtime gate, not a missing dependency — same shape as kanban.
+    """
+    # NB: the registry key is "hermes-yuanbao" (tools/yuanbao_tools.py::_TOOLSET),
+    # not "yuanbao".
+    if item.get("name") != "hermes-yuanbao":
+        return False
+    tools = item.get("tools") or []
+    return bool(tools) and all(str(tool).startswith("yb_") for tool in tools)
+
+
 def _doctor_tool_availability_detail(toolset: str) -> str:
     """Optional explanatory suffix for toolsets whose doctor status needs context."""
     if toolset == "kanban" and not os.environ.get("HERMES_KANBAN_TASK"):
         return "(runtime-gated; loaded only for dispatcher-spawned workers)"
+    if toolset == "hermes-yuanbao":
+        return "(runtime-gated; loaded only inside a yuanbao gateway session)"
     return ""
 
 
@@ -143,6 +160,10 @@ def _apply_doctor_tool_availability_overrides(available: list[str], unavailable:
         if _is_kanban_worker_env_gate(item):
             if "kanban" not in updated_available:
                 updated_available.append("kanban")
+            continue
+        if _is_yuanbao_session_env_gate(item):
+            if "hermes-yuanbao" not in updated_available:
+                updated_available.append("hermes-yuanbao")
             continue
         if name == "honcho" and _honcho_is_configured_for_doctor():
             if "honcho" not in updated_available:
@@ -686,24 +707,35 @@ def run_doctor(args):
     # return without running the rest of the diagnostics — the user has
     # already seen the advisory and just wants to silence it.
     if ack_target:
+        from hermes_cli.npm_audit import is_ghsa_id
         from hermes_cli.security_advisories import (
             ADVISORIES,
             ack_advisory,
+            ack_npm_advisory,
         )
         valid_ids = {a.id for a in ADVISORIES}
-        if ack_target not in valid_ids:
+        ack_target = ack_target.strip()
+        # Two ID namespaces are accepted: the curated PyPI supply-chain catalog
+        # (exact match) and npm advisories (GHSA IDs, validated by shape). The
+        # GHSA path is deliberately NOT checked against live `npm audit` output
+        # — this fast path exits before any audit runs, and requiring one would
+        # make acking slow and dependent on node_modules being installed.
+        if ack_target in valid_ids:
+            persisted = ack_advisory(ack_target)
+            silenced = "It will no longer trigger startup banners."
+        elif is_ghsa_id(ack_target):
+            persisted = ack_npm_advisory(ack_target)
+            silenced = "It will no longer count as a blocking doctor issue."
+        else:
             print(color(
-                f"Unknown advisory ID: {ack_target!r}. Known IDs: "
+                f"Unknown advisory ID: {ack_target!r}. Expected a GHSA ID "
+                f"(GHSA-xxxx-xxxx-xxxx) or one of: "
                 f"{', '.join(sorted(valid_ids)) or '(none)'}",
                 Colors.RED,
             ))
             sys.exit(2)
-        if ack_advisory(ack_target):
-            print(color(
-                f"  ✓ Acknowledged advisory {ack_target}. "
-                f"It will no longer trigger startup banners.",
-                Colors.GREEN,
-            ))
+        if persisted:
+            print(color(f"  ✓ Acknowledged advisory {ack_target}. {silenced}", Colors.GREEN))
         else:
             print(color(
                 f"  ✗ Failed to persist ack for {ack_target}. "
@@ -1894,13 +1926,24 @@ def run_doctor(args):
             (PROJECT_ROOT, "ui-tui workspace", ["--workspace", "ui-tui"]),
             (_whatsapp_bridge_dir, "WhatsApp bridge", []),
         ]
-        for npm_dir, label, audit_extra in npm_audit_targets:
+        from hermes_cli.npm_audit import (
+            classify_runtime_exposure,
+            parse_audit_report,
+            partition_acked,
+            remediation_hint,
+        )
+        from hermes_cli.security_advisories import get_acked_npm_ids
+
+        _acked_npm = get_acked_npm_ids()
+
+        def _run_npm_audit(npm_dir, audit_extra):
+            """Run `npm audit --json` for one target; None when unavailable."""
             # For workspace-scoped audits run from PROJECT_ROOT the
             # node_modules check must use the workspace root; standalone dirs
             # (whatsapp-bridge) check their own node_modules.
             check_dir = PROJECT_ROOT if audit_extra else npm_dir
             if not (check_dir / "node_modules").exists():
-                continue
+                return None
             try:
                 # Use resolved absolute path so Windows can execute
                 # npm.cmd (CreateProcessW can't run bare .cmd names).
@@ -1910,65 +1953,123 @@ def run_doctor(args):
                     capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=30,
                 )
                 import json as _json
-                audit_data = _json.loads(audit_result.stdout) if audit_result.stdout.strip() else {}
-                vuln_count = audit_data.get("metadata", {}).get("vulnerabilities", {})
-                critical = vuln_count.get("critical", 0)
-                high = vuln_count.get("high", 0)
-                moderate = vuln_count.get("moderate", 0)
-                total = critical + high + moderate
-                # Determine a scoped fix command for the remediation hint.
-                if audit_extra and audit_extra[0] == "--workspace":
-                    # Detection (`npm audit --workspace <name>`) is read-only and
-                    # safe, but `npm audit fix --workspace <name>` crashes on
-                    # current npm with "Cannot read properties of null (reading
-                    # 'edgesOut')" — an arborist bug with workspace-filtered
-                    # audit fix. The root-level `npm audit fix` can crash on the
-                    # same tree with "isDescendantOf", so do not hand the user a
-                    # manual fix command for these build-tool advisories.
-                    fix_cmd = None
-                elif audit_extra == ["--workspaces=false"]:
-                    fix_cmd = f"cd {npm_dir} && npm audit fix --workspaces=false"
+                if not audit_result.stdout.strip():
+                    return None
+                return parse_audit_report(_json.loads(audit_result.stdout))
+            except Exception:
+                return None
+
+        def _workspace_pkg_json(audit_extra):
+            """package.json for a --workspace target, for dev/runtime classification."""
+            if not (audit_extra and audit_extra[0] == "--workspace"):
+                return {}
+            try:
+                import json as _json
+                return _json.loads(
+                    (PROJECT_ROOT / audit_extra[1] / "package.json").read_text(encoding="utf-8")
+                )
+            except Exception:
+                return {}
+
+        def _blocking_for(summary):
+            return partition_acked(summary, _acked_npm)[0] if summary else None
+
+        npm_results = [
+            (npm_dir, label, audit_extra, _run_npm_audit(npm_dir, audit_extra))
+            for npm_dir, label, audit_extra in npm_audit_targets
+        ]
+
+        # `--fix`: the workspace advisories have no safe scoped remediation
+        # (see remediation_hint), but a root lockfile refresh re-resolves the
+        # shared tree against the current `overrides` and registry state, which
+        # is what actually clears them. Deliberately NOT `npm audit fix --force`:
+        # that resolves by semver-major bumps and package *downgrades*, which is
+        # not a call automation should make.
+        if should_fix and any(
+            (b := _blocking_for(s)) and b.total for _, _, _, s in npm_results if s
+        ):
+            check_info("Refreshing the root lockfile (npm install --package-lock-only)…")
+            try:
+                refresh = subprocess.run(
+                    [_npm_bin, "install", "--package-lock-only", "--no-audit", "--no-fund"],
+                    cwd=str(PROJECT_ROOT),
+                    capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=300,
+                )
+                if refresh.returncode == 0:
+                    before = {
+                        label: (_blocking_for(s).total if s else 0)
+                        for _, label, _, s in npm_results
+                    }
+                    npm_results = [
+                        (npm_dir, label, audit_extra, _run_npm_audit(npm_dir, audit_extra))
+                        for npm_dir, label, audit_extra, _ in npm_results
+                    ]
+                    for _, label, _, s in npm_results:
+                        after = _blocking_for(s).total if s else 0
+                        delta = before.get(label, 0) - after
+                        if delta > 0:
+                            check_info(f"{label}: cleared {delta} (now {after})")
+                            fixed_count += 1
                 else:
-                    fix_cmd = f"cd {npm_dir} && npm audit fix"
-                if total == 0:
-                    check_ok(f"{label} deps", "(no known vulnerabilities)")
-                elif critical > 0 or high > 0:
-                    if fix_cmd:
-                        vuln_detail = (
-                            f"{critical} critical, {high} high, {moderate} moderate — run: {fix_cmd}"
+                    check_info("Lockfile refresh failed; leaving the lockfile untouched.")
+            except Exception:
+                check_info("Lockfile refresh could not be run; leaving the lockfile untouched.")
+
+        for npm_dir, label, audit_extra, summary in npm_results:
+            if summary is None:
+                continue
+            blocking, acknowledged = partition_acked(summary, _acked_npm)
+            critical, high, moderate = blocking.critical, blocking.high, blocking.moderate
+            total = blocking.total
+            fix_cmd = remediation_hint(npm_dir, audit_extra)
+
+            if total == 0:
+                detail = "(no known vulnerabilities)"
+                if acknowledged.total:
+                    detail = f"({acknowledged.total} acknowledged, no blocking issues)"
+                check_ok(f"{label} deps", detail)
+            elif critical > 0 or high > 0:
+                counts = f"{critical} critical, {high} high, {moderate} moderate"
+                if fix_cmd:
+                    vuln_detail = f"{counts} — run: {fix_cmd}"
+                else:
+                    vuln_detail = f"{counts} — clears via a root lockfile bump (hermes doctor --fix)"
+                check_warn(f"{label} deps", f"({vuln_detail})")
+                # Whether these advisories are build-time-only is DERIVED from
+                # the audit graph, not assumed. The previous hardcoded
+                # "build-time tooling (not runtime)" note was wrong for `web`,
+                # where react-router ships to the browser.
+                if audit_extra and audit_extra[0] == "--workspace":
+                    build_only, runtime_pkgs = classify_runtime_exposure(
+                        blocking, _workspace_pkg_json(audit_extra)
+                    )
+                    if build_only:
+                        check_info(
+                            "  ^ build-time tooling only (devDependencies; not shipped at "
+                            "runtime); if manual npm remediation errors with an arborist "
+                            "crash it's a known npm bug — clears via a lockfile bump"
                         )
                     else:
-                        vuln_detail = (
-                            f"{critical} critical, {high} high, {moderate} moderate — "
-                            "build-tool advisory; clears via lockfile bump"
-                        )
-                    check_warn(
-                        f"{label} deps",
-                        f"({vuln_detail})"
-                    )
-                    if audit_extra and audit_extra[0] == "--workspace":
-                        # The web/ui-tui workspace advisories are in build-time
-                        # tooling (esbuild/vite, etc.), not runtime code that ships
-                        # to users. Manual npm remediation may error with a known
-                        # arborist crash (edgesOut / isDescendantOf) on this monorepo
-                        # tree — in that case it is an npm bug, not a Hermes one.
                         check_info(
-                            "  ^ build-time tooling (not runtime); if manual npm remediation "
-                            "errors with an arborist crash it's a known npm bug — clears "
-                            "via a lockfile bump"
+                            "  ^ ships at runtime via "
+                            f"{', '.join(runtime_pkgs)} — assess before dismissing"
                         )
-                    issues.append(
-                        f"{label} has {total} npm "
-                        f"{'vulnerability' if total == 1 else 'vulnerabilities'}"
-                    )
-                else:
-                    check_ok(
-                        f"{label} deps",
-                        f"({moderate} moderate "
-                        f"{'vulnerability' if moderate == 1 else 'vulnerabilities'})",
-                    )
-            except Exception:
-                pass
+                issues.append(
+                    f"{label} has {total} npm "
+                    f"{'vulnerability' if total == 1 else 'vulnerabilities'}"
+                )
+            else:
+                check_ok(
+                    f"{label} deps",
+                    f"({moderate} moderate "
+                    f"{'vulnerability' if moderate == 1 else 'vulnerabilities'})",
+                )
+
+            # Acknowledged advisories are never silently dropped — they stop
+            # blocking, but every run still shows what was dismissed.
+            for ghsa in sorted(acknowledged.advisory_ids):
+                advisory = acknowledged.advisories[ghsa]
+                check_info(f"  ~ acknowledged {ghsa} ({advisory.source_package}) — not counted")
 
     if _is_termux():
         check_info("Termux compatibility fallbacks:")
@@ -2420,9 +2521,16 @@ def run_doctor(args):
         
         for item in unavailable:
             env_vars = item.get("missing_vars") or item.get("env_vars") or []
+            reason = item.get("reason") or ""
             if env_vars:
                 vars_str = ", ".join(env_vars)
                 check_warn(item["name"], f"(missing {vars_str})")
+            elif reason:
+                # A toolset gated on a check_fn rather than requires_env can
+                # explain itself via unavailable_reason. "system dependency not
+                # met" below is the last-resort wording for toolsets that say
+                # nothing about why they are gated.
+                check_warn(item["name"], f"({reason})")
             else:
                 check_warn(item["name"], "(system dependency not met)")
 

@@ -677,5 +677,6 @@ registry.register(
         task_id=kw.get("task_id"),
     ),
     check_fn=_browser_cdp_check,
+    unavailable_reason="no CDP endpoint configured — run `/browser connect` or set browser.cdp_url",
     emoji="🧪",
 )

@@ -86,6 +86,7 @@ def register(ctx) -> None:
             schema=schema,
             handler=handler,
             check_fn=check_meet_requirements,
+            unavailable_reason="playwright not installed — pip install playwright",
             emoji=emoji,
         )
 

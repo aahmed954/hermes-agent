@@ -243,3 +243,39 @@ class TestDocsGenerator:
         # Each entry must round-trip through json and carry the surfaces.
         json.dumps(index)
         assert all("command" in e and "appUrl" in e for e in index)
+
+    @pytest.mark.parametrize("failure_mode", ["exception", "empty"])
+    def test_generator_failure_preserves_valid_index(
+        self, tmp_path, monkeypatch, failure_mode
+    ):
+        import importlib.util
+
+        script = (
+            Path(__file__).resolve().parents[2]
+            / "website"
+            / "scripts"
+            / "extract-automation-blueprints.py"
+        )
+        spec = importlib.util.spec_from_file_location(
+            f"extract_cron_blueprints_{failure_mode}", script
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        output = tmp_path / "automation-blueprints-index.json"
+        expected = [{"key": "existing-valid-entry"}]
+        output.write_text(json.dumps(expected), encoding="utf-8")
+        monkeypatch.setattr(mod, "OUTPUT", output)
+
+        if failure_mode == "exception":
+
+            def fail_build():
+                raise RuntimeError("forced generator failure")
+
+            monkeypatch.setattr(mod, "build_index", fail_build)
+        else:
+            monkeypatch.setattr(mod, "build_index", lambda: [])
+
+        assert mod.main() != 0
+        assert json.loads(output.read_text(encoding="utf-8")) == expected
